@@ -14,7 +14,6 @@ LOD_BIAS=""
 LOD_BIAS_MODEL=""
 DOF_VALUE=""
 FOG_VALUE=""
-BLUR_VALUE=""
 ENABLE_CONSOLE=0
 TRUST_ADDRESSES=0
 ADDRESS_FILE_OVERRIDE=""
@@ -124,14 +123,6 @@ parse_option() {
                 exit 1
             fi
             FOG_VALUE="$2"
-            OPT_SHIFT=2
-            ;;
-        --blur)
-            if [[ ! "${2:-}" =~ ^([0-9]+([.][0-9]*)?|[.][0-9]+)$ ]]; then
-                log "Error: $1 requires a non-negative decimal number."
-                exit 1
-            fi
-            BLUR_VALUE="$2"
             OPT_SHIFT=2
             ;;
         --trust-addresses)
@@ -397,7 +388,7 @@ if ! { exec {INSTANCE_LOCK_FD}<>"${XDG_RUNTIME_DIR:-/tmp}/cod-qol-$GAME_EXE.lock
 fi
 
 SETTINGS_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/cod-qol/settings.conf"
-SETTING_KEYS=(fov fov-scale fov-auto fps lodbias lodbias-model dof fog blur)
+SETTING_KEYS=(fov fov-scale fov-auto fps lodbias lodbias-model dof fog console)
 
 # Prints "key<TAB>value" for each entry of one section of the settings file.
 settings_section() {
@@ -427,7 +418,7 @@ setting_overridden() {
         lodbias-model) [[ -n "$LOD_BIAS_MODEL" ]] ;;
         dof) [[ -n "$DOF_VALUE" ]] ;;
         fog) [[ -n "$FOG_VALUE" ]] ;;
-        blur) [[ -n "$BLUR_VALUE" ]] ;;
+        console) (( ENABLE_CONSOLE )) ;;
     esac
 }
 
@@ -453,6 +444,7 @@ create_settings_template() {
 # lodbias-model = 10      # r_modelLodBias detail level, 0 to 10 (Black Ops III)
 # dof = 0                 # r_dof_enable, 0 or 1
 # fog = 0                 # r_fog, 0 or 1
+# console = 1             # console patch, 0 or 1
 TEMPLATE
     }; then
         log "Warning: could not create the settings file $SETTINGS_FILE."
@@ -486,6 +478,17 @@ apply_saved_settings() {
         [[ -v saved[$key] ]] || continue
         if setting_overridden "$key"; then continue; fi
         value=${saved[$key]}
+        if [[ "$key" == console ]]; then
+            if [[ "$value" != 0 && "$value" != 1 ]]; then
+                log "Error: invalid setting $key=$value in $SETTINGS_FILE."
+                exit 1
+            fi
+            if [[ "$value" == 1 ]]; then
+                ENABLE_CONSOLE=1
+                applied+=("--console")
+            fi
+            continue
+        fi
         if ! ( parse_option "--$key" "$value" ); then
             log "Error: invalid setting $key=$value in $SETTINGS_FILE."
             exit 1
@@ -500,7 +503,12 @@ apply_saved_settings() {
 
 apply_saved_settings
 
-if [[ -z "$CG_FOV$CG_FOVSCALE$FOV_AUTO$COM_MAXFPS$LOD_BIAS$LOD_BIAS_MODEL$DOF_VALUE$FOG_VALUE$BLUR_VALUE" ]] &&
+# Slashless input is applied without --console on the multiplayer executables.
+case "$GAME_EXE" in
+    BlackOpsMP.exe|CoDWaWmp.exe|iw5mp.exe) ENABLE_CONSOLE=1 ;;
+esac
+
+if [[ -z "$CG_FOV$CG_FOVSCALE$FOV_AUTO$COM_MAXFPS$LOD_BIAS$LOD_BIAS_MODEL$DOF_VALUE$FOG_VALUE" ]] &&
     (( ! ENABLE_CONSOLE )); then
     log "No settings to apply. Pass options or add a settings file (see the README)."
     [[ -n "$GAME_PID" ]] || exit 1
@@ -587,7 +595,6 @@ is_plausible_value() {
         r_lodBiasRigid|r_lodBiasSkinned)
                      awk -v v="$val" 'BEGIN { exit !(v >= -1000 && v <= 0) }' ;;
         r_modelLodBias) awk -v v="$val" 'BEGIN { exit !(v >= 0 && v <= 10) }' ;;
-        r_blur)      awk -v v="$val" 'BEGIN { exit !(v >= 0 && v <= 100) }' ;;
         *)           return 1 ;;
     esac
 }
@@ -1107,6 +1114,8 @@ restore_bo3_fov() {
 # Retail BO3 updates ADS depth of field without consulting r_dof_enable, so
 # freezing the dvar at 0 still leaves the aim-down-sights blur. BOIII gates
 # this site on the dvar; forcing the skip branch removes ADS DOF entirely.
+# TODO: find the site by scanning for the signature (as bo3_count_in_code does for the
+# Arxan sites) if a game update moves it and this patch starts failing the signature check
 patch_bo3_ads_dof() {
     local site=0x141116edb patch='e9 0b 00 00 00 90 90'
     local expected=488d93b41e13008bcee8f70fffffeb7e4489b3581d1300
@@ -1193,6 +1202,8 @@ enable_console() {
     case "$GAME_EXE" in
         BlackOps3.exe)               enable_bo3_console ;;
         BlackOps.exe|BlackOpsMP.exe) enable_bo1_console ;;
+        CoDWaWmp.exe)                enable_waw_mp_console ;;
+        iw5mp.exe)                   enable_mw3_mp_console ;;
         *) log "Skipping --console because $GAME_EXE has no console patch." ;;
     esac
 }
@@ -1208,7 +1219,7 @@ enable_bo1_console() {
 
     base=$(game_module_start) || return 1
     if [[ -z "$base" ]] || (( base != 0x400000 )); then
-        log "Error: --console requires the supported $GAME_EXE image at 0x400000."
+        log "Error: the console patch requires the supported $GAME_EXE image at 0x400000."
         return 1
     fi
 
@@ -1243,7 +1254,7 @@ enable_bo1_console() {
 
     while read -r addr expected; do
         if ! actual=$(read_hex "$addr" "$(( ${#expected} / 2 ))") || [[ "$actual" != "$expected" ]]; then
-            log "Error: --console signature mismatch or unreadable memory at $addr in $GAME_EXE."
+            log "Error: console signature mismatch or unreadable memory at $addr in $GAME_EXE."
             return 1
         fi
     done <<< "$signatures"
@@ -1282,11 +1293,115 @@ restore_bo1_console() {
     fi
 }
 
-# Unwinds whichever title enable_console patched; only those two can own a patch.
+enable_waw_mp_console() {
+    local lock_fd addr=0x493d6f check expected actual
+    # Keep the process directory locked until cleanup completes
+    if ! { exec {lock_fd}<"/proc/$PID" && flock -n "$lock_fd"; }; then
+        log "Error: could not lock the World at War process for console patching."
+        return 1
+    fi
+
+    while read -r check expected; do
+        if ! actual=$(read_hex "$check" "$(( ${#expected} / 2 ))") || [[ "$actual" != "$expected" ]]; then
+            log "Error: console signature mismatch or unreadable memory at $check in $GAME_EXE."
+            return 1
+        fi
+    done <<'SIGNATURES'
+0x400108 504500004c010600421fea4a
+0x493d5f 3c5c0f84940000003c2f0f848c000000e8ec18000084c07439
+SIGNATURES
+
+    # Jumps over the connected-to-a-server check so typed text always runs as a command
+    if ! pika patch "$PID" "$addr" 'e9 36 00 00 00' >/dev/null; then
+        log "Error: could not enable the World at War console at $addr."
+        return 1
+    fi
+    CONSOLE_PATCHES+=("$addr")
+    log 'Enabled slashless World at War console input.'
+}
+
+restore_waw_mp_console() {
+    pika restore "$PID" "${CONSOLE_PATCHES[0]}" >/dev/null ||
+        log "Could not restore World at War console code at ${CONSOLE_PATCHES[0]}."
+}
+
+# Prints a value as four little-endian hex bytes.
+le32_hex() {
+    local v=$(( $1 & 0xffffffff ))
+    printf '%02x %02x %02x %02x' $(( v & 255 )) $(( v >> 8 & 255 )) $(( v >> 16 & 255 )) $(( v >> 24 & 255 ))
+}
+
+enable_mw3_mp_console() {
+    local lock_fd addr expected actual new char stub stub_len
+    local stub_addr=0x140446320 drop_addr=0x1400b47ee resume_addr=0x1400b4761
+    # Keep the process directory locked until cleanup completes
+    if ! { exec {lock_fd}<"/proc/$PID" && flock -n "$lock_fd"; }; then
+        log "Error: could not lock the Modern Warfare 3 process for console patching."
+        return 1
+    fi
+
+    # Temporary fix: the filter drops a fixed list of characters that the console key types
+    # on non-US layouts (grave, tilde, section, half, not, degree, superscripts, ordinals)
+    # TODO: drop the one character event that follows the toggle keypress instead
+    stub=
+    for char in 0x7e 0xa7 0xbd 0xac 0xb0 0xb2 0xb3 0xba 0xaa; do
+        stub+="81 fa $(le32_hex "$char") 0f 84 $(le32_hex "$(( drop_addr - (stub_addr + (${#stub} + 1) / 3 + 12) ))") "
+    done
+    stub+="e9 $(le32_hex "$(( resume_addr - (stub_addr + (${#stub} + 1) / 3 + 5) ))")"
+    stub_len=$(( (${#stub} + 1) / 3 ))
+
+    while read -r addr expected; do
+        if ! actual=$(read_hex "$addr" "$(( ${#expected} / 2 ))") || [[ "$actual" != "$expected" ]]; then
+            log "Error: console signature mismatch or unreadable memory at $addr in $GAME_EXE."
+            return 1
+        fi
+    done <<'SIGNATURES'
+0x140000138 50450000648607005e3a746a
+0x1400b4758 83fa7e0f848d000000
+0x1400b4d2b 488b054e791603807810000f841afdffff488b0545ca5201807810000f8409fdffff
+0x1400b5164 0f84fb0000008bcee87fca1b00
+SIGNATURES
+    printf -v expected '%0*d' $(( stub_len * 2 )) 0
+    if ! actual=$(read_hex "$stub_addr" "$stub_len") || [[ "$actual" != "$expected" ]]; then
+        log "Error: console signature mismatch or unreadable memory at $stub_addr in $GAME_EXE."
+        return 1
+    fi
+
+    # The key handler drops the toggle unless the server allows client consoles and
+    # cl_enableRCon is set. Enter wraps the line in a whitelisted rcon command, so the
+    # call is retargeted at Cbuf_AddText.
+    while read -r addr new; do
+        if ! pika patch "$PID" "$addr" "$new" >/dev/null; then
+            log "Error: could not enable the Modern Warfare 3 console at $addr."
+            restore_mw3_mp_console
+            return 1
+        fi
+        CONSOLE_PATCHES+=("$addr")
+    done <<PATCHES
+$stub_addr $stub
+0x1400b4758 e9 $(le32_hex "$(( stub_addr - 0x1400b475d ))") 90 90 90 90
+0x1400b4d36 90 90 90 90 90 90
+0x1400b4d47 90 90 90 90 90 90
+0x1400b516d $(le32_hex "$(( 0x140262850 - 0x1400b5171 ))")
+PATCHES
+    log 'Enabled the Modern Warfare 3 console. Press the console key (tilde on US keyboards).'
+}
+
+restore_mw3_mp_console() {
+    local i
+    for ((i = ${#CONSOLE_PATCHES[@]} - 1; i >= 0; i--)); do
+        pika restore "$PID" "${CONSOLE_PATCHES[i]}" >/dev/null ||
+            log "Could not restore Modern Warfare 3 console code at ${CONSOLE_PATCHES[i]}."
+    done
+}
+
+# Unwinds whichever title enable_console patched; only those four can own a patch.
 restore_console() {
     case "$GAME_EXE" in
         BlackOps3.exe)               restore_bo3_console ;;
         BlackOps.exe|BlackOpsMP.exe) restore_bo1_console ;;
+        CoDWaWmp.exe)                restore_waw_mp_console ;;
+        iw5mp.exe)                   restore_mw3_mp_console ;;
     esac
 }
 
@@ -1462,7 +1577,6 @@ freeze_visual_dvars() {
     local -a pending=()
     [[ -n "$DOF_VALUE" ]] && pending+=("r_dof_enable:$DOF_VALUE:i32")
     [[ -n "$FOG_VALUE" ]] && pending+=("r_fog:$FOG_VALUE:i32")
-    [[ -n "$BLUR_VALUE" ]] && pending+=("r_blur:$BLUR_VALUE:f32")
     if [[ -n "$LOD_BIAS" ]]; then
         case "$GAME_EXE" in
             iw6sp64_ship.exe|iw6mp64_ship.exe)
@@ -1543,7 +1657,6 @@ if [[ "$GAME_EXE" == BlackOps3.exe ]]; then
         if [[ "$DOF_VALUE" == 0 ]]; then patch_bo3_ads_dof || true; fi
     fi
     if [[ -n "$FOG_VALUE" ]]; then bo3_unlock_dvar '98 ad 50 84' 1 "$FOG_VALUE" r_fog || true; fi
-    if [[ -n "$BLUR_VALUE" ]]; then bo3_unlock_dvar 'e3 a4 6c 0c' 2 "$BLUR_VALUE" r_blur || true; fi
     if [[ -n "$LOD_BIAS" ]]; then bo3_unlock_dvar 'd7 9c cb b0' 2 "$LOD_BIAS" r_lodBiasRigid || true; fi
     if [[ -n "$LOD_BIAS_MODEL" ]]; then bo3_unlock_dvar 'e7 b7 bf 6b' 2 "$LOD_BIAS_MODEL" r_modelLodBias || true; fi
     if [[ -n "$BO3_FOV_TARGET" ]]; then
@@ -1625,7 +1738,7 @@ if [[ -n "$CG_FOV_VALUE" && "$GAME_EXE" == s1_mp64_ship.exe ]] &&
     exit 1
 fi
 
-if [[ -n "$LOD_BIAS" || -n "$LOD_BIAS_MODEL" || -n "$DOF_VALUE" || -n "$FOG_VALUE" || -n "$BLUR_VALUE" ]]; then
+if [[ -n "$LOD_BIAS" || -n "$LOD_BIAS_MODEL" || -n "$DOF_VALUE" || -n "$FOG_VALUE" ]]; then
     if [[ -n "$VALUE_OFFSET" ]] || discover_fov_layout; then
         freeze_visual_dvars
     else
