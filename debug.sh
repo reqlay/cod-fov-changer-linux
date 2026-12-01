@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Sourced by cod-fov-changer.sh when --debug is passed. Not meant to run standalone.
+# Sourced by cod-qol.sh when --debug is passed. Not meant to run standalone.
 
 # Picks the first available terminal for --debug output when stdout isn't a TTY.
 pick_terminal() {
@@ -47,7 +47,7 @@ open_terminal() {
     esac
 
     if command -v systemd-run >/dev/null 2>&1; then
-        DEBUG_TERM_UNIT="cod-fov-changer-debug-$$"
+        DEBUG_TERM_UNIT="cod-qol-debug-$$"
         systemd-run --user --unit="$DEBUG_TERM_UNIT" --collect --quiet -- "${argv[@]}"
     else
         # On non-systemd setups the terminal stays a child of this script,
@@ -65,7 +65,7 @@ open_terminal() {
 # TTY and a game command was given (wrapper mode), spawns a terminal tailing
 # that log. Sets DEBUG_LOG and DEBUG_TERM_UNIT/DEBUG_TERM_PID for the caller.
 start_debug_output() {
-    DEBUG_LOG="${XDG_RUNTIME_DIR:-/tmp}/cod-fov-changer-debug.log"
+    DEBUG_LOG="${XDG_RUNTIME_DIR:-/tmp}/cod-qol-debug.log"
     {
         log "DISPLAY=${DISPLAY:-<unset>} WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-<unset>}" \
             "XDG_SESSION_TYPE=${XDG_SESSION_TYPE:-<unset>} XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-<unset>}"
@@ -75,7 +75,7 @@ start_debug_output() {
 
             if [[ -n "$DEBUG_TERM_APP" ]]; then
                 open_terminal "$DEBUG_TERM_APP" \
-                    "tail -f '$DEBUG_LOG' | grep --line-buffered -E '^\[cod-fov|(WARN|ERROR).*pika'" >>"$DEBUG_LOG" 2>&1
+                    "tail -f '$DEBUG_LOG' | grep --line-buffered -E '^\[cod-qol|(WARN|ERROR).*pika'" >>"$DEBUG_LOG" 2>&1
             else
                 log "No terminal emulator found for --debug; check $DEBUG_LOG manually."
             fi

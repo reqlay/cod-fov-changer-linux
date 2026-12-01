@@ -3,12 +3,12 @@ set -euo pipefail
 
 # Usage and flags: see README.md.
 
-CG_FOV="90.0"
+CG_FOV=""
 FOV_GIVEN=0
-CG_FOVSCALE="1.0"
+CG_FOVSCALE=""
 FOV_SCALE_GIVEN=0
 FOV_AUTO=""
-COM_MAXFPS="250"
+COM_MAXFPS=""
 FPS_GIVEN=0
 LOD_BIAS=""
 LOD_BIAS_MODEL=""
@@ -16,9 +16,10 @@ DOF_VALUE=""
 FOG_VALUE=""
 BLUR_VALUE=""
 ENABLE_CONSOLE=0
-FORCE_CONFIG=0
-CONFIG_FILE_OVERRIDE=""
+TRUST_ADDRESSES=0
+ADDRESS_FILE_OVERRIDE=""
 DEBUG=0
+OPT_SHIFT=0
 GAME_EXES=(
     iw3sp.exe iw3mp.exe
     CoDWaW.exe CoDWaWmp.exe
@@ -31,41 +32,43 @@ GAME_EXES=(
     BlackOps3.exe
 )
 
-# Always stderr, not stdout: several functions' stdout is a data channel
-# (mapfile/command substitution reads addresses from it) that a tagged
-# line would corrupt. The "[cod-fov]" prefix lets --debug's filter exclude noise.
+# Writes to stderr because several functions return data on stdout.
 log() {
-    echo "[cod-fov] $*" >&2
+    echo "[cod-qol] $*" >&2
 }
 
 debug() {
     [[ "$DEBUG" -eq 1 ]] || return 0
-    echo "[cod-fov:debug] $*" >&2
+    echo "[cod-qol:debug] $*" >&2
 }
 
-while [[ $# -gt 0 ]]; do
+# Parses one option from the arguments and sets OPT_SHIFT to the number of
+# arguments it consumed, or 0 if the first argument is not an option.
+parse_option() {
     case "$1" in
         --fov)
-            if [[ -z "${2:-}" || "$2" == --* ]]; then
-                log "Error: $1 requires a value."
+            if [[ ! "${2:-}" =~ ^([0-9]+([.][0-9]*)?|[.][0-9]+)$ ]] ||
+                ! awk -v v="$2" 'BEGIN { exit !(v >= 1 && v <= 180) }'; then
+                log "Error: $1 requires a decimal number from 1 to 180."
                 exit 1
             fi
             CG_FOV="$2"
             FOV_GIVEN=1
-            shift 2
+            OPT_SHIFT=2
             ;;
         --fovscale|--fov-scale)
-            if [[ -z "${2:-}" || "$2" == --* ]]; then
-                log "Error: $1 requires a value."
+            if [[ "${2:-}" == auto ]]; then
+                log "Error: --fov-scale auto was replaced by --fov-auto <target FOV>."
                 exit 1
             fi
-            if [[ "$2" == auto ]]; then
-                log "Error: --fov-scale auto was replaced by --fov-auto <target FOV>."
+            if [[ ! "${2:-}" =~ ^([0-9]+([.][0-9]*)?|[.][0-9]+)$ ]] ||
+                ! awk -v v="$2" 'BEGIN { exit !(v >= 0.2 && v <= 2) }'; then
+                log "Error: $1 requires a decimal number from 0.2 to 2."
                 exit 1
             fi
             CG_FOVSCALE="$2"
             FOV_SCALE_GIVEN=1
-            shift 2
+            OPT_SHIFT=2
             ;;
         --fov-auto)
             if [[ ! "${2:-}" =~ ^[0-9]+([.][0-9]*)?$ ]] ||
@@ -74,12 +77,16 @@ while [[ $# -gt 0 ]]; do
                 exit 1
             fi
             FOV_AUTO="$2"
-            shift 2
+            OPT_SHIFT=2
             ;;
         --fps)
+            if [[ ! "${2:-}" =~ ^[0-9]+$ ]] || (( 10#$2 > 1000 )); then
+                log "Error: $1 requires an integer from 0 to 1000."
+                exit 1
+            fi
             COM_MAXFPS="$2"
             FPS_GIVEN=1
-            shift 2
+            OPT_SHIFT=2
             ;;
         --lodbias)
             if [[ ! "${2:-}" =~ ^-?([0-9]+([.][0-9]*)?|[.][0-9]+)$ ]] ||
@@ -88,7 +95,7 @@ while [[ $# -gt 0 ]]; do
                 exit 1
             fi
             LOD_BIAS="$2"
-            shift 2
+            OPT_SHIFT=2
             ;;
         --lodbias-model)
             if [[ ! "${2:-}" =~ ^([0-9]+([.][0-9]*)?|[.][0-9]+)$ ]] ||
@@ -97,11 +104,11 @@ while [[ $# -gt 0 ]]; do
                 exit 1
             fi
             LOD_BIAS_MODEL="$2"
-            shift 2
+            OPT_SHIFT=2
             ;;
         --console)
             ENABLE_CONSOLE=1
-            shift
+            OPT_SHIFT=1
             ;;
         --dof)
             if [[ "${2:-}" != 0 && "${2:-}" != 1 ]]; then
@@ -109,7 +116,7 @@ while [[ $# -gt 0 ]]; do
                 exit 1
             fi
             DOF_VALUE="$2"
-            shift 2
+            OPT_SHIFT=2
             ;;
         --fog)
             if [[ "${2:-}" != 0 && "${2:-}" != 1 ]]; then
@@ -117,7 +124,7 @@ while [[ $# -gt 0 ]]; do
                 exit 1
             fi
             FOG_VALUE="$2"
-            shift 2
+            OPT_SHIFT=2
             ;;
         --blur)
             if [[ ! "${2:-}" =~ ^([0-9]+([.][0-9]*)?|[.][0-9]+)$ ]]; then
@@ -125,24 +132,38 @@ while [[ $# -gt 0 ]]; do
                 exit 1
             fi
             BLUR_VALUE="$2"
-            shift 2
+            OPT_SHIFT=2
             ;;
-        --force-config)
-            FORCE_CONFIG=1
-            shift
+        --trust-addresses)
+            TRUST_ADDRESSES=1
+            OPT_SHIFT=1
             ;;
-        --config-file)
-            CONFIG_FILE_OVERRIDE="$2"
-            shift 2
+        --address-file)
+            ADDRESS_FILE_OVERRIDE="$2"
+            OPT_SHIFT=2
             ;;
         --debug)
             DEBUG=1
-            shift
+            OPT_SHIFT=1
             ;;
         *)
-            break
+            OPT_SHIFT=0
             ;;
     esac
+}
+
+while [[ $# -gt 0 ]]; do
+    parse_option "$@"
+    if (( ! OPT_SHIFT )); then
+        if [[ "$1" == -- ]]; then
+            shift
+        elif [[ "$1" == --* ]]; then
+            log "Error: unknown option $1."
+            exit 1
+        fi
+        break
+    fi
+    shift "$OPT_SHIFT"
 done
 
 if [[ -n "$FOV_AUTO" ]] && (( FOV_SCALE_GIVEN )); then
@@ -344,15 +365,127 @@ else
 
     log "Found $GAME_EXE with PID $PID"
 
-    # Sleeping for 5 seconds to let the game finish loading.
     sleep 5
 fi
 
-# One instance per game: a second would stack conflicting freezes on the same
-# addresses. The kernel releases the flock on exit, so crashes leave no stale lock.
-if ! { exec {INSTANCE_LOCK_FD}<>"${XDG_RUNTIME_DIR:-/tmp}/cod-fov-changer-$GAME_EXE.lock" && flock -n "$INSTANCE_LOCK_FD"; }; then
-    log "Error: another cod-fov-changer instance is already attached to $GAME_EXE."
+# One instance per game; the kernel releases the lock on exit.
+if ! { exec {INSTANCE_LOCK_FD}<>"${XDG_RUNTIME_DIR:-/tmp}/cod-qol-$GAME_EXE.lock" && flock -n "$INSTANCE_LOCK_FD"; }; then
+    log "Error: another cod-qol instance is already attached to $GAME_EXE."
     exit 1
+fi
+
+SETTINGS_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/cod-qol/settings.conf"
+SETTING_KEYS=(fov fov-scale fov-auto fps lodbias lodbias-model dof fog blur)
+
+# Prints "key<TAB>value" for each entry of one section of the settings file.
+settings_section() {
+    awk -v sec="$1" '
+        /^[[:space:]]*(#|$)/ { next }
+        /^\[/ { in_sec = ($0 == "[" sec "]"); next }
+        in_sec {
+            i = index($0, "=")
+            key = i ? substr($0, 1, i - 1) : $0
+            val = i ? substr($0, i + 1) : ""
+            sub(/[ \t]*#.*$/, "", val)
+            gsub(/^[ \t]+|[ \t]+$/, "", key)
+            gsub(/^[ \t]+|[ \t]+$/, "", val)
+            print key "\t" val
+        }
+    ' "$SETTINGS_FILE"
+}
+
+# True when the command line already set the option for a settings key.
+setting_overridden() {
+    case "$1" in
+        fov) (( FOV_GIVEN )) ;;
+        fov-scale) (( FOV_SCALE_GIVEN )) || [[ -n "$FOV_AUTO" ]] ;;
+        fov-auto) [[ -n "$FOV_AUTO" ]] || (( FOV_SCALE_GIVEN )) ;;
+        fps) (( FPS_GIVEN )) ;;
+        lodbias) [[ -n "$LOD_BIAS" ]] ;;
+        lodbias-model) [[ -n "$LOD_BIAS_MODEL" ]] ;;
+        dof) [[ -n "$DOF_VALUE" ]] ;;
+        fog) [[ -n "$FOG_VALUE" ]] ;;
+        blur) [[ -n "$BLUR_VALUE" ]] ;;
+    esac
+}
+
+# Writes a settings file in which every setting is commented out.
+create_settings_template() {
+    if ! { mkdir -p "$(dirname "$SETTINGS_FILE")" && cat > "$SETTINGS_FILE" <<'TEMPLATE'
+# cod-qol settings
+#
+# Settings are grouped in a section named after the game executable, such as
+# [BlackOps3.exe] or [iw5mp.exe]. Each setting is applied only when it is set,
+# and only for that game. A command-line option overrides the same setting
+# here. Lines starting with # are comments, and a # after a value starts a
+# comment. Remove the leading # from a line to enable it.
+#
+# A section cannot set both fov-auto and fov-scale.
+
+# [BlackOps3.exe]
+# fov = 90                # base cg_fov (hip-fire FOV); Black Ops III: 60 to 120
+# fov-auto = 103          # target horizontal FOV at 16:9, 60 to 120
+# fov-scale = 1.0         # cg_fovScale; Black Ops III: projection multiplier, 0.2 to 2
+# fps = 250               # com_maxfps, 0 to 1000
+# lodbias = -1000         # r_lodBiasRigid and r_lodBiasSkinned, -1000 to 0
+# lodbias-model = 10      # r_modelLodBias detail level, 0 to 10 (Black Ops III)
+# dof = 0                 # r_dof_enable, 0 or 1
+# fog = 0                 # r_fog, 0 or 1
+# blur = 0                # r_blur, 0 or higher
+TEMPLATE
+    }; then
+        log "Warning: could not create the settings file $SETTINGS_FILE."
+        return 0
+    fi
+    log "Created the settings file $SETTINGS_FILE with every setting commented out."
+}
+
+# Applies the [$GAME_EXE] section of the settings file to every option the
+# command line left unset. Values go through parse_option, so they are
+# validated like the flags.
+apply_saved_settings() {
+    if [[ ! -f "$SETTINGS_FILE" ]]; then
+        create_settings_template
+        return 0
+    fi
+    local -A saved=()
+    local key value applied=()
+    while IFS=$'\t' read -r key value; do
+        if [[ " ${SETTING_KEYS[*]} " != *" $key "* ]]; then
+            log "Ignoring unknown setting '$key' in [$GAME_EXE] of $SETTINGS_FILE."
+            continue
+        fi
+        saved[$key]=$value
+    done < <(settings_section "$GAME_EXE")
+    if [[ -v saved[fov-auto] && -v saved[fov-scale] ]]; then
+        log "Error: [$GAME_EXE] in $SETTINGS_FILE sets both fov-auto and fov-scale."
+        exit 1
+    fi
+    for key in "${SETTING_KEYS[@]}"; do
+        [[ -v saved[$key] ]] || continue
+        if setting_overridden "$key"; then continue; fi
+        value=${saved[$key]}
+        if ! ( parse_option "--$key" "$value" ); then
+            log "Error: invalid setting $key=$value in $SETTINGS_FILE."
+            exit 1
+        fi
+        parse_option "--$key" "$value"
+        applied+=("--$key $value")
+    done
+    if (( ${#applied[@]} )); then
+        log "Applied saved settings from $SETTINGS_FILE: ${applied[*]}"
+    fi
+}
+
+apply_saved_settings
+
+if [[ -z "$CG_FOV$CG_FOVSCALE$FOV_AUTO$COM_MAXFPS$LOD_BIAS$LOD_BIAS_MODEL$DOF_VALUE$FOG_VALUE$BLUR_VALUE" ]] &&
+    (( ! ENABLE_CONSOLE )); then
+    log "No settings to apply. Pass options or add a settings file (see the README)."
+    [[ -n "$GAME_PID" ]] || exit 1
+    while is_game_running; do sleep 1; done
+    wait "$GAME_PID" 2>/dev/null
+    exit $?
 fi
 
 if [[ -n "$FOV_AUTO" && "$GAME_EXE" != BlackOps3.exe ]]; then
@@ -363,7 +496,7 @@ if [[ -n "$FOV_AUTO" && "$GAME_EXE" != BlackOps3.exe ]]; then
     fi
 fi
 
-CONFIG_FILE="${CONFIG_FILE_OVERRIDE:-${XDG_CONFIG_HOME:-$HOME/.config}/cod-fov-changer.conf}"
+ADDRESS_FILE="${ADDRESS_FILE_OVERRIDE:-${XDG_CACHE_HOME:-$HOME/.cache}/cod-qol/addresses.conf}"
 
 # Config sections are keyed by process name (e.g. "[iw4mp.exe]") so one
 # file can hold addresses for multiple binaries/games without collision.
@@ -372,11 +505,11 @@ config_section() {
         $0 == "[" exe "]" { found=1; next }
         /^\[/ { found=0 }
         found { print }
-    ' "$CONFIG_FILE"
+    ' "$ADDRESS_FILE"
 }
 
 load_config() {
-    [[ -f "$CONFIG_FILE" ]] || return 1
+    [[ -f "$ADDRESS_FILE" ]] || return 1
 
     CG_FOV_VALUE="" CG_FOVSCALE_VALUE="" COM_MAXFPS_VALUE=""
     # shellcheck disable=SC1090
@@ -386,19 +519,19 @@ load_config() {
 }
 
 # Only call after a verified discover_dvar_addresses success,
-# not after --force-config, which doesn't confirm this build's address.
+# not after --trust-addresses, which doesn't confirm this build's address.
 save_config() {
-    mkdir -p "$(dirname "$CONFIG_FILE")"
+    mkdir -p "$(dirname "$ADDRESS_FILE")"
 
     local tmp
     tmp=$(mktemp)
 
-    if [[ -f "$CONFIG_FILE" ]]; then
+    if [[ -f "$ADDRESS_FILE" ]]; then
         awk -v exe="$GAME_EXE" '
             $0 == "[" exe "]" { skip=1; next }
             /^\[/ { skip=0 }
             !skip { print }
-        ' "$CONFIG_FILE" > "$tmp"
+        ' "$ADDRESS_FILE" > "$tmp"
     fi
 
     {
@@ -408,8 +541,8 @@ save_config() {
         echo "COM_MAXFPS_VALUE=$COM_MAXFPS_VALUE"
     } >> "$tmp"
 
-    mv "$tmp" "$CONFIG_FILE"
-    log "Saved discovered addresses to $CONFIG_FILE (section [$GAME_EXE])"
+    mv "$tmp" "$ADDRESS_FILE"
+    log "Saved discovered addresses to $ADDRESS_FILE (section [$GAME_EXE])"
 }
 
 # A wrong address can still read successfully
@@ -601,9 +734,8 @@ pika_has_batch_patch() {
 }
 
 # Scans the game image for Arxan's checksum-comparison idioms and forces every
-# comparison to "equal" in one pika patch-batch call. A single batch keeps the
-# window in which a check could fire on a half-patched chain as small as possible.
-# Prints {patched, by_variant, addresses} JSON; on any site failure it rolls back
+# comparison to "equal" in one pika patch-batch call. Prints
+# {patched, by_variant, addresses} JSON; on any site failure it rolls back
 # the sites that succeeded and returns non-zero.
 bo3_integrity_patch() {
     local base=0x140000000 pe_offset image_size image_end
@@ -759,8 +891,8 @@ prepare_bo3() {
     local lock_fd base
     local -a unsupported=()
 
-    if (( FORCE_CONFIG )); then
-        log 'Error: --force-config is unsupported in Black Ops III.'
+    if (( TRUST_ADDRESSES )); then
+        log 'Error: --trust-addresses is unsupported in Black Ops III.'
         return 1
     fi
     if (( FPS_GIVEN )); then unsupported+=(--fps); fi
@@ -870,7 +1002,7 @@ enable_bo3_fov() {
         log "Set Black Ops III FOV slider = $CG_FOV at $hip_addr."
         hip="$CG_FOV"
     fi
-    scale="$CG_FOVSCALE"
+    scale="${CG_FOVSCALE:-1}"
     target="$hip"
     if [[ -n "$FOV_AUTO" ]]; then
         scale=1
@@ -1382,7 +1514,7 @@ if [[ "$GAME_EXE" == BlackOps3.exe ]]; then
     if (( ENABLE_CONSOLE )); then
         enable_console || true
     fi
-    if (( ! ENABLE_CONSOLE || FOV_GIVEN || FOV_SCALE_GIVEN )) || [[ -n "$FOV_AUTO" ]]; then
+    if (( FOV_GIVEN || FOV_SCALE_GIVEN )) || [[ -n "$FOV_AUTO" ]]; then
         enable_bo3_fov || true
     fi
     if [[ -n "$DOF_VALUE" ]]; then
@@ -1407,11 +1539,11 @@ if (( ENABLE_CONSOLE )); then
     enable_console || true
 fi
 
-if [[ "$FORCE_CONFIG" -eq 1 ]]; then
+if [[ "$TRUST_ADDRESSES" -eq 1 ]]; then
     if ! load_config; then
-        log "Skipping FOV and FPS settings: --force-config found no usable [$GAME_EXE] section in $CONFIG_FILE."
+        log "Skipping FOV and FPS settings: --trust-addresses found no usable [$GAME_EXE] section in $ADDRESS_FILE."
     else
-        log "Using addresses from config (--force-config, unverified):" \
+        log "Using addresses from the address file (--trust-addresses, unverified):" \
             "cg_fov=$CG_FOV_VALUE cg_fovScale=$CG_FOVSCALE_VALUE com_maxfps=$COM_MAXFPS_VALUE"
     fi
 else
@@ -1419,7 +1551,7 @@ else
 
     if load_config && config_values_plausible; then
         USED_CONFIG=1
-        log "Using saved addresses from $CONFIG_FILE:" \
+        log "Using saved addresses from $ADDRESS_FILE:" \
             "cg_fov=$CG_FOV_VALUE cg_fovScale=$CG_FOVSCALE_VALUE com_maxfps=$COM_MAXFPS_VALUE"
     fi
 
@@ -1477,22 +1609,26 @@ if [[ -n "$CG_FOV_VALUE" ]]; then
     elif [[ -n "$FOV_AUTO" ]] && ! CG_FOVSCALE=$(auto_fov_scale "$FOV_AUTO" "$CG_FOV"); then
         log "Skipping --fov-auto $FOV_AUTO: with --fov $CG_FOV it needs a cg_fovScale outside 0.2 to 2."
     else
-        if pika freeze --dtype f32 --interval 250 "$PID" "$CG_FOV_VALUE" "$CG_FOV"; then
-            FROZEN_ADDRS+=("$CG_FOV_VALUE")
-            log "Set cg_fov      = $CG_FOV at $CG_FOV_VALUE"
-        else
-            log "Could not freeze cg_fov at $CG_FOV_VALUE."
+        if (( FOV_GIVEN )); then
+            if pika freeze --dtype f32 --interval 250 "$PID" "$CG_FOV_VALUE" "$CG_FOV"; then
+                FROZEN_ADDRS+=("$CG_FOV_VALUE")
+                log "Set cg_fov      = $CG_FOV at $CG_FOV_VALUE"
+            else
+                log "Could not freeze cg_fov at $CG_FOV_VALUE."
+            fi
         fi
-        if pika freeze --dtype f32 --interval 250 "$PID" "$CG_FOVSCALE_VALUE" "$CG_FOVSCALE"; then
-            FROZEN_ADDRS+=("$CG_FOVSCALE_VALUE")
-            log "Set cg_fovScale = $CG_FOVSCALE at $CG_FOVSCALE_VALUE"
-        else
-            log "Could not freeze cg_fovScale at $CG_FOVSCALE_VALUE."
+        if [[ -n "$CG_FOVSCALE" ]]; then
+            if pika freeze --dtype f32 --interval 250 "$PID" "$CG_FOVSCALE_VALUE" "$CG_FOVSCALE"; then
+                FROZEN_ADDRS+=("$CG_FOVSCALE_VALUE")
+                log "Set cg_fovScale = $CG_FOVSCALE at $CG_FOVSCALE_VALUE"
+            else
+                log "Could not freeze cg_fovScale at $CG_FOVSCALE_VALUE."
+            fi
         fi
     fi
 fi
 
-if [[ -n "$CG_FOV_VALUE" ]]; then
+if [[ -n "$CG_FOV_VALUE" ]] && (( FPS_GIVEN )); then
     if [[ "$GAME_EXE" != s1_sp64_ship.exe && "$GAME_EXE" != s1_mp64_ship.exe ]] || prepare_aw_fps; then
         if pika freeze --dtype i32 --interval 250 "$PID" "$COM_MAXFPS_VALUE" "$COM_MAXFPS"; then
             FROZEN_ADDRS+=("$COM_MAXFPS_VALUE")
