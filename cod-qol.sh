@@ -1463,7 +1463,13 @@ freeze_visual_dvars() {
     [[ -n "$DOF_VALUE" ]] && pending+=("r_dof_enable:$DOF_VALUE:i32")
     [[ -n "$FOG_VALUE" ]] && pending+=("r_fog:$FOG_VALUE:i32")
     [[ -n "$BLUR_VALUE" ]] && pending+=("r_blur:$BLUR_VALUE:f32")
-    [[ -n "$LOD_BIAS" ]] && pending+=("r_lodBiasRigid:$LOD_BIAS:f32" "r_lodBiasSkinned:$LOD_BIAS:f32")
+    if [[ -n "$LOD_BIAS" ]]; then
+        case "$GAME_EXE" in
+            iw6sp64_ship.exe|iw6mp64_ship.exe)
+                log "Skipping --lodbias because $GAME_EXE does not support it." ;;
+            *) pending+=("r_lodBiasRigid:$LOD_BIAS:f32" "r_lodBiasSkinned:$LOD_BIAS:f32") ;;
+        esac
+    fi
     [[ -n "$LOD_BIAS_MODEL" ]] && pending+=("r_modelLodBias:$LOD_BIAS_MODEL:f32")
     (( ${#pending[@]} )) || return 0
 

@@ -12,7 +12,7 @@ Quality-of-life tweaks for Call of Duty on Linux: FOV, FPS, a console and a few 
 | Black Ops | `BlackOps.exe`, `BlackOpsMP.exe` | Verified |
 | Modern Warfare 3 (2011) | `iw5sp.exe`, `iw5mp.exe` | Verified |
 | Black Ops II | `t6sp.exe`, `t6mp.exe`, `t6zm.exe` | Experimental |
-| Ghosts | `iw6sp64_ship.exe`, `iw6mp64_ship.exe` | Experimental |
+| Ghosts | `iw6sp64_ship.exe`, `iw6mp64_ship.exe` | Verified |
 | Advanced Warfare | `s1_sp64_ship.exe`, `s1_mp64_ship.exe` | Verified** |
 | Black Ops III | `BlackOps3.exe` | Verified* |
 
@@ -46,7 +46,7 @@ next to the script.
 | `--fov-auto` | decimal, 60 to 120 | Target horizontal FOV at 16:9 (Black Ops III*) |
 | `--fov-scale` | decimal, 0.2 to 2 | `cg_fovScale` (Black Ops III*: projection multiplier, reapplied by restarting the script after you move the FOV slider) |
 | `--fps` | integer, 0 to 1000 | `com_maxfps` |
-| `--lodbias` | decimal, -1000 to 0 | `r_lodBiasRigid` and `r_lodBiasSkinned` (Black Ops III: rigid only) |
+| `--lodbias` | decimal, -1000 to 0 | `r_lodBiasRigid` and `r_lodBiasSkinned` (Black Ops III: rigid only; not supported on Ghosts) |
 | `--lodbias-model` | decimal, 0 to 10 | `r_modelLodBias` (Black Ops III) |
 | `--dof` | `0` or `1` | `r_dof_enable` (Black Ops III `--dof 0`*) |
 | `--fog` | `0` or `1` | `r_fog` |
