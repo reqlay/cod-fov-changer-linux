@@ -56,9 +56,14 @@ Experimental entries use the shared dvar discovery path and still need in-game t
 | `--dof <0\|1>`        | `r_dof_enable` depth of field | off |
 | `--fog <0\|1>`        | `r_fog` distance fog | off |
 | `--blur <value>`     | `r_blur` screen blur | off |
-| `--console`         | Native console in Black Ops Campaign and solo Zombies, slashless input in Black Ops Multiplayer, experimental native console in Black Ops III | off |
+| `--console`         | Native console in Black Ops Campaign and solo Zombies, slashless input in Black Ops Multiplayer, experimental native console in Black Ops III; out of scope for Black Ops II | off |
 | `--force-config`     | use the saved config's addresses directly, with no validity check | off |
 | `--config-file <path>` | read/write the config at this path instead of the default | off |
+
+A flag the running title does not support, or a patch that cannot be applied,
+is logged and skipped. The remaining flags still apply. Only a failure that
+leaves nothing to do (the game's own image is not the supported build, or no
+dvar addresses could be found and nothing else was applied) ends the run.
 
 ### Black Ops console
 
@@ -74,6 +79,31 @@ enable the stock console in Game Options if needed. The script restores the orig
 it exits while the game is still running. The toggle behavior and key handler
 locations were checked against [LinkerMod's console toggle](https://github.com/Nukem9/LinkerMod/blob/development/components/game_mod/cl_console.cpp)
 and [key handler patches](https://github.com/Nukem9/LinkerMod/blob/development/components/game_mod/dllmain.cpp#L212-L216).
+
+#### Slashless input
+
+The stock console discards a line that does not start with `/` or `\`, so the
+script inverts that branch. Both executables carry it, at one site each, and
+both patches are `84 c0 75 35 90`: `test al,al` followed by `jne +0x35`, where
+the game has `84 c0 74 37` (`je +0x37`). In the singleplayer executable the
+branch follows a call, and the site at `0x5121ee` also drops that call
+(`e8fd95efff84c07437`). In the multiplayer executable only the branch itself is
+patched, at `0x422c9e`, because multiplayer already has the console.
+
+Black Ops III does not need this: its two sites enable the console check and
+its caller. Black Ops II has no console at all. To carry the behaviour to
+another title, find that title's console line handler, then the branch that
+rejects a line without a prefix — a call returning a bool in `al` and a
+`test al,al`, or just the `test al,al` — and invert or NOP it from that
+title's console function, adding the expected bytes to its signature list.
+
+The sites are fixed offsets for one verified build, not pattern scans, and the
+expected bytes are re-read before each write, so a game update disables the
+patch instead of corrupting the game's input path.
+
+### Black Ops II console
+
+Black Ops II console support is out of scope for this project.
 
 ### Black Ops III console
 
@@ -148,6 +178,19 @@ patches as [BOIII's arxan component](https://github.com/Ezz-lol/boiii-free/blob/
 applied in a single `pika patch-batch` call so the checks see a consistent
 state. This needs a pika build with the `patch-batch` and `restore-batch`
 commands. It restores the check code on exit with `pika restore-batch`.
+
+[T7 Patch](https://github.com/Scroptss/T7Patch-src) replaces those same
+comparisons from `DllMain`, so by the time this script attaches there are no
+original idiom bytes left to find. The script therefore looks for the patched
+form as well, using T7 Patch's own site counts (518 / 259 / 847), and reuses a
+bypass that is already installed instead of reporting an error or patching over
+it. It leaves that bypass in place on exit, because T7 Patch counts a complete
+bypass from another module as its own and never re-applies it. T7 Patch
+re-applies its patches once when the game signals readiness, which is roughly
+when this script attaches, so a scan whose expected bytes change underneath it
+is retried instead of ending the run. If the script
+owns the bypass and T7 Patch is loaded when the script exits, the script leaves
+the bypass installed for the same reason.
 
 For the BO3 frame rate cap, set `MaxFPS` in `players/config.ini` before
 starting the game. The stock config lists `0` for uncapped and supports

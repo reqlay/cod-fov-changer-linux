@@ -190,6 +190,7 @@ BO3_HOOK=""
 BO3_STUB=""
 BO3_ADS_DOF_PATCH=""
 BO3_INTEGRITY_ADDRS=()
+BO3_INTEGRITY_FOREIGN=0
 BO3_FOV_TARGET=""
 BO3_FOV_HIP_ADDR=""
 BO3_FOV_SCALE_ADDR=""
@@ -241,11 +242,7 @@ fi
 cleanup() {
     local addr fps_unfrozen=1
     if (( ${#CONSOLE_PATCHES[@]} )) && is_game_running; then
-        if [[ "$GAME_EXE" == BlackOps3.exe ]]; then
-            restore_bo3_console
-        else
-            restore_bo1_console
-        fi
+        restore_console
     fi
     if [[ -n "$BO3_STUB" ]] && is_game_running; then
         restore_bo3_fov || true
@@ -254,7 +251,11 @@ cleanup() {
         restore_bo3_ads_dof || true
     fi
     if (( ${#BO3_INTEGRITY_ADDRS[@]} )) && is_game_running; then
-        restore_bo3_integrity || true
+        if bo3_t7patch_present; then
+            log 'Leaving the Black Ops III integrity bypass installed because T7 Patch depends on it.'
+        else
+            restore_bo3_integrity || true
+        fi
     fi
 
     for addr in "${FROZEN_ADDRS[@]}"; do
@@ -546,6 +547,59 @@ bo3_spaced_hex() {
     sed -E 's/(..)/\1 /g; s/ +$//' <<<"$1"
 }
 
+# Counts `pattern` hits inside the game image's executable ranges.
+bo3_count_in_code() {
+    local pattern="$1" base=0x140000000 pe_offset image_size image_end
+    pe_offset=$(read_i32 $(( base + 0x3c ))) && [[ -n "$pe_offset" ]] || return 1
+    image_size=$(read_i32 $(( base + pe_offset + 0x50 ))) && [[ -n "$image_size" ]] || return 1
+    image_end=$(( base + image_size ))
+
+    local -a exec_ranges=()
+    mapfile -t exec_ranges < <(pika maps "$PID" --json 2>/dev/null \
+        | jq -r '.[] | select(.permissions | contains("x")) | "\(.start) \(.end)"')
+
+    local hit addr range start end inside count=0
+    while read -r hit; do
+        addr=$(( hit ))
+        (( addr >= base && addr < image_end )) || continue
+        inside=0
+        for range in "${exec_ranges[@]}"; do
+            read -r start end <<<"$range"
+            if (( addr >= start && addr < end )); then
+                inside=1
+                break
+            fi
+        done
+        (( inside )) && count=$(( count + 1 ))
+    done < <(aob_addresses "$pattern" --include-readonly)
+    echo "$count"
+}
+
+# T7 Patch replaces the same checksum comparisons and counts a complete bypass
+# from another module as its own, so whoever patches first must also restore.
+# These are its expected site counts for the supported build.
+bo3_foreign_bypass_present() {
+    local crc1 crc2 crc3
+    crc1=$(bo3_count_in_code '48 31 c9 90 90 90') || return 1
+    crc2=$(bo3_count_in_code '48 31 c9 90 90 90 90 90') || return 1
+    crc3=$(bo3_count_in_code '48 31 c0 48 31 d2') || return 1
+    (( crc1 >= 518 && crc2 >= 259 && crc3 >= 847 ))
+}
+
+bo3_t7patch_present() {
+    pika maps "$PID" --json 2>/dev/null \
+        | jq -e 'any(.[]; (.pathname // "") | ascii_downcase | contains("t7patch"))' >/dev/null
+}
+
+# Succeeds when the installed pika provides atomic batch patching.
+pika_has_batch_patch() {
+    local cmd help
+    for cmd in patch-batch restore-batch; do
+        help=$(command pika "$cmd" --help 2>/dev/null) || return 1
+        [[ $help == *--suspend* ]] || return 1
+    done
+}
+
 # Scans the game image for Arxan's checksum-comparison idioms and forces every
 # comparison to "equal" in one pika patch-batch call. A single batch keeps the
 # window in which a check could fire on a half-patched chain as small as possible.
@@ -597,9 +651,21 @@ bo3_integrity_patch() {
         counts+=("$count")
     done
 
+    local counts_json
+    counts_json=$(printf '%s\n' "${counts[@]}" | jq -R 'tonumber' | jq -s '.')
+    if (( ${#sites[@]} == 0 )); then
+        jq -cn --argjson c "$counts_json" '{patched:0, by_variant:$c, addresses:[]}'
+        return 0
+    fi
+
+    if ! pika_has_batch_patch; then
+        jq -cn '{error:"this pika build lacks patch-batch and restore-batch with --suspend, which applying the integrity bypass needs. Install the fork at https://github.com/reqlay/pika."}'
+        return 1
+    fi
+
     local result applied failed
     if ! result=$(printf '%s\n' "${sites[@]}" | jq -s '.' | pika patch-batch "$PID" --suspend --json); then
-        log 'Error: pika patch-batch failed.'
+        jq -cn '{error:"pika patch-batch failed"}'
         return 1
     fi
     applied=$(jq -r '.applied' <<<"$result")
@@ -615,16 +681,11 @@ bo3_integrity_patch() {
         fi
         local first_err
         first_err=$(jq -r '[.results[] | select(.ok | not)][0] | "\(.address): \(.error)"' <<<"$result")
-        log "Error: integrity patch failed at $failed site(s); rolled back $applied. First failure: $first_err"
+        jq -cn --arg e "integrity patch failed at $failed site(s); rolled back $applied. First failure: $first_err" \
+            '{error:$e}'
         return 1
     fi
-    if (( applied == 0 )); then
-        log 'Error: no integrity check sites found in the game image.'
-        return 1
-    fi
-
-    local counts_json addrs_json
-    counts_json=$(printf '%s\n' "${counts[@]}" | jq -R 'tonumber' | jq -s '.')
+    local addrs_json
     addrs_json=$(printf '%s\n' "${ok_addrs[@]}" | jq -R . | jq -s '.')
     jq -cn --argjson n "$applied" --argjson c "$counts_json" --argjson a "$addrs_json" \
         '{patched:$n, by_variant:$c, addresses:$a}'
@@ -644,17 +705,45 @@ bo3_integrity_restore() {
 # Arxan weaves each checksum comparison into control flow, so a mismatch
 # surfaces later as an unrelated crash. Forcing every comparison to "equal"
 # is how BOIII keeps the stock client stable with code patches applied.
+#
+# T7 Patch installs the same bypass from DllMain and re-applies it once when the
+# game signals readiness, which is roughly when this script attaches. A scan
+# that lands between those two writes fails its expected-bytes check, so a
+# failed or empty attempt is retried instead of ending the run; if the bypass
+# turns out to be complete, the other module owns it and this one steps aside.
 neutralize_bo3_integrity() {
-    if (( ${#BO3_INTEGRITY_ADDRS[@]} )); then
+    if (( BO3_INTEGRITY_FOREIGN )) || (( ${#BO3_INTEGRITY_ADDRS[@]} )); then
         return 0
     fi
-    local result
-    if ! result=$(bo3_integrity_patch); then
-        log 'Error: could not neutralize Black Ops III integrity checks.'
-        return 1
-    fi
-    mapfile -t BO3_INTEGRITY_ADDRS < <(jq -r '.addresses[]' <<<"$result")
-    log "Neutralized $(jq -r '.patched' <<<"$result") Black Ops III integrity check sites (variants $(jq -r '.by_variant | join("/")' <<<"$result"))."
+    local attempt result err='no integrity check sites found in the game image.'
+    for (( attempt = 0; attempt < 6; attempt++ )); do
+        if (( attempt > 0 )); then sleep 1; fi
+        if result=$(bo3_integrity_patch); then
+            mapfile -t BO3_INTEGRITY_ADDRS < <(jq -r '.addresses[]' <<<"$result")
+            if (( ${#BO3_INTEGRITY_ADDRS[@]} )); then
+                log "Neutralized $(jq -r '.patched' <<<"$result") Black Ops III integrity check sites (variants $(jq -r '.by_variant | join("/")' <<<"$result"))."
+                return 0
+            fi
+        else
+            err=$(jq -r '.error // empty' <<<"$result" 2>/dev/null)
+            [[ -n "$err" ]] || err='could not neutralize Black Ops III integrity checks.'
+        fi
+        if bo3_foreign_bypass_present; then
+            BO3_INTEGRITY_FOREIGN=1
+            BO3_INTEGRITY_ADDRS=()
+            if bo3_t7patch_present; then
+                log 'Reusing the Arxan bypass installed by T7 Patch.'
+            else
+                log 'Reusing an Arxan bypass installed by another module.'
+            fi
+            return 0
+        fi
+        if (( attempt == 0 )); then
+            log 'Integrity check bytes changed while scanning; retrying.'
+        fi
+    done
+    log "Error: $err"
+    return 1
 }
 
 restore_bo3_integrity() {
@@ -691,6 +780,9 @@ prepare_bo3() {
     if [[ "$(read_hex 0x140000168 12)" != 5045000064860b0055637b6a ]]; then
         log 'Error: Black Ops III PE header differs from the supported Steam build.'
         return 1
+    fi
+    if bo3_t7patch_present; then
+        log 'T7 Patch is loaded in the Black Ops III process.'
     fi
 }
 
@@ -942,14 +1034,20 @@ restore_bo3_dvars() {
     done
 }
 
+# Console support is per title, not per engine: Black Ops III patches its own
+# console check and Black Ops patches the stock toggle. Every other supported
+# title has no console to patch.
+enable_console() {
+    case "$GAME_EXE" in
+        BlackOps3.exe)               enable_bo3_console ;;
+        BlackOps.exe|BlackOpsMP.exe) enable_bo1_console ;;
+        *) log "Skipping --console because $GAME_EXE has no console patch." ;;
+    esac
+}
+
 enable_bo1_console() {
     local base addr expected actual toggle padding signatures i lock_fd
     local -a addrs patches
-
-    if [[ "$GAME_EXE" != BlackOps.exe && "$GAME_EXE" != BlackOpsMP.exe ]]; then
-        log "Error: --console requires BlackOps.exe or BlackOpsMP.exe."
-        return 1
-    fi
     # Keep the process directory locked until cleanup completes
     if ! { exec {lock_fd}<"/proc/$PID" && flock -n "$lock_fd"; }; then
         log "Error: could not lock the Black Ops process for console patching."
@@ -1032,6 +1130,14 @@ restore_bo1_console() {
     fi
 }
 
+# Unwinds whichever title enable_console patched; only those two can own a patch.
+restore_console() {
+    case "$GAME_EXE" in
+        BlackOps3.exe)               restore_bo3_console ;;
+        BlackOps.exe|BlackOpsMP.exe) restore_bo1_console ;;
+    esac
+}
+
 # Name string constants live in read-only memory (.rdata/.rodata),
 # which pika's aob scan excludes unless told otherwise. Filtered to
 # MODULE_START/MODULE_END (see read_pe_header) to exclude the same
@@ -1081,12 +1187,26 @@ pool_field_candidates() {
     printf '%s\n' "${all_hits[@]}"
 }
 
+# A dvar_t starts with its name pointer, a second pointer into the same name
+# pool (either direction from the name, e.g. r_blur holds name-0x20), and a
+# small type field (1 bool, 2 float, 6 int). Other structures can hold the name
+# pointer by coincidence, which is what leaves several candidates behind.
+dvar_header_plausible() {
+    local field=$1 name_ptr name2 type
+    name_ptr=$(read_i32 "$field") || return 1
+    name2=$(read_i32 $(( field + 4 ))) || return 1
+    type=$(read_i32 $(( field + 0x10 ))) || return 1
+    [[ -n "$name_ptr" && -n "$name2" && -n "$type" ]] || return 1
+    (( name2 > 0x10000 && type >= 0 && type <= 15 )) || return 1
+    (( name2 > name_ptr - 0x1000 && name2 < name_ptr + 0x1000 ))
+}
+
 # Picks whichever pooled candidate for $1 matches at the already-known $3
 # value_offset. With $4, a match holds $4 as its reset value (0x20 past the
 # current value). Otherwise a match has a plausible current value for $2.
 resolve_dvar_field() {
     local name="$1" plausibility_key="$2" value_offset="$3" reset_default="${4:-}"
-    local -a candidates matches=()
+    local -a candidates matches=() structured=()
     local field
 
     mapfile -t candidates < <(pool_field_candidates "$name") || return 1
@@ -1098,6 +1218,13 @@ resolve_dvar_field() {
             is_plausible_value "$plausibility_key" "$(printf '0x%x' $(( field + value_offset )))" && matches+=("$field")
         fi
     done
+
+    if [[ "${#matches[@]}" -gt 1 ]]; then
+        for field in "${matches[@]}"; do
+            dvar_header_plausible "$field" && structured+=("$field")
+        done
+        matches=("${structured[@]}")
+    fi
 
     if [[ "${#matches[@]}" -ne 1 ]]; then
         log "Discovery: '$name' has ${#candidates[@]} field candidate(s), ${#matches[@]} matching - expected exactly 1."
@@ -1246,23 +1373,26 @@ track_fov() {
 }
 
 VALUE_OFFSET=""
+CG_FOV_VALUE=""
+CG_FOVSCALE_VALUE=""
+COM_MAXFPS_VALUE=""
 
 if [[ "$GAME_EXE" == BlackOps3.exe ]]; then
     prepare_bo3
     if (( ENABLE_CONSOLE )); then
-        enable_bo3_console
+        enable_console || true
     fi
     if (( ! ENABLE_CONSOLE || FOV_GIVEN || FOV_SCALE_GIVEN )) || [[ -n "$FOV_AUTO" ]]; then
-        enable_bo3_fov
+        enable_bo3_fov || true
     fi
     if [[ -n "$DOF_VALUE" ]]; then
-        bo3_unlock_dvar '27 33 81 0d' 1 "$DOF_VALUE" r_dof_enable
-        if [[ "$DOF_VALUE" == 0 ]]; then patch_bo3_ads_dof; fi
+        bo3_unlock_dvar '27 33 81 0d' 1 "$DOF_VALUE" r_dof_enable || true
+        if [[ "$DOF_VALUE" == 0 ]]; then patch_bo3_ads_dof || true; fi
     fi
-    if [[ -n "$FOG_VALUE" ]]; then bo3_unlock_dvar '98 ad 50 84' 1 "$FOG_VALUE" r_fog; fi
-    if [[ -n "$BLUR_VALUE" ]]; then bo3_unlock_dvar 'e3 a4 6c 0c' 2 "$BLUR_VALUE" r_blur; fi
-    if [[ -n "$LOD_BIAS" ]]; then bo3_unlock_dvar 'd7 9c cb b0' 2 "$LOD_BIAS" r_lodBiasRigid; fi
-    if [[ -n "$LOD_BIAS_MODEL" ]]; then bo3_unlock_dvar 'e7 b7 bf 6b' 2 "$LOD_BIAS_MODEL" r_modelLodBias; fi
+    if [[ -n "$FOG_VALUE" ]]; then bo3_unlock_dvar '98 ad 50 84' 1 "$FOG_VALUE" r_fog || true; fi
+    if [[ -n "$BLUR_VALUE" ]]; then bo3_unlock_dvar 'e3 a4 6c 0c' 2 "$BLUR_VALUE" r_blur || true; fi
+    if [[ -n "$LOD_BIAS" ]]; then bo3_unlock_dvar 'd7 9c cb b0' 2 "$LOD_BIAS" r_lodBiasRigid || true; fi
+    if [[ -n "$LOD_BIAS_MODEL" ]]; then bo3_unlock_dvar 'e7 b7 bf 6b' 2 "$LOD_BIAS_MODEL" r_modelLodBias || true; fi
     if [[ -n "$BO3_FOV_TARGET" ]]; then
         track_bo3_fov
     else
@@ -1274,16 +1404,16 @@ if [[ "$GAME_EXE" == BlackOps3.exe ]]; then
 fi
 
 if (( ENABLE_CONSOLE )); then
-    enable_bo1_console
+    enable_console || true
 fi
 
 if [[ "$FORCE_CONFIG" -eq 1 ]]; then
     if ! load_config; then
-        log "Error: --force-config given but no usable [$GAME_EXE] section in $CONFIG_FILE."
-        exit 1
+        log "Skipping FOV and FPS settings: --force-config found no usable [$GAME_EXE] section in $CONFIG_FILE."
+    else
+        log "Using addresses from config (--force-config, unverified):" \
+            "cg_fov=$CG_FOV_VALUE cg_fovScale=$CG_FOVSCALE_VALUE com_maxfps=$COM_MAXFPS_VALUE"
     fi
-    log "Using addresses from config (--force-config, unverified):" \
-        "cg_fov=$CG_FOV_VALUE cg_fovScale=$CG_FOVSCALE_VALUE com_maxfps=$COM_MAXFPS_VALUE"
 else
     USED_CONFIG=0
 
@@ -1304,6 +1434,7 @@ else
         DISCOVERY_TIMEOUT=120
         elapsed=0
 
+        discovered=1
         until discover_dvar_addresses; do
             if ! kill -0 "$PID" 2>/dev/null; then
                 log "Game process exited during discovery."
@@ -1312,16 +1443,23 @@ else
 
             elapsed=$(( elapsed + DISCOVERY_RETRY_INTERVAL ))
             if [[ "$elapsed" -ge "$DISCOVERY_TIMEOUT" ]]; then
-                log "Dynamic address discovery timed out after ${DISCOVERY_TIMEOUT}s."
-                exit 1
+                discovered=0
+                break
             fi
 
             log "Retrying in ${DISCOVERY_RETRY_INTERVAL}s (make sure you're past the main menu, in a loaded level/match)..."
             sleep "$DISCOVERY_RETRY_INTERVAL"
         done
 
-        log "Discovered cg_fov=$CG_FOV_VALUE cg_fovScale=$CG_FOVSCALE_VALUE com_maxfps=$COM_MAXFPS_VALUE"
-        save_config
+        if (( discovered )); then
+            log "Discovered cg_fov=$CG_FOV_VALUE cg_fovScale=$CG_FOVSCALE_VALUE com_maxfps=$COM_MAXFPS_VALUE"
+            save_config
+        elif (( ${#CONSOLE_PATCHES[@]} )); then
+            log "Skipping FOV and FPS settings because address discovery timed out after ${DISCOVERY_TIMEOUT}s."
+        else
+            log "Error: dynamic address discovery timed out after ${DISCOVERY_TIMEOUT}s."
+            exit 1
+        fi
     fi
 fi
 
@@ -1333,31 +1471,41 @@ if [[ -n "$LOD_BIAS" || -n "$LOD_BIAS_MODEL" || -n "$DOF_VALUE" || -n "$FOG_VALU
     fi
 fi
 
-if [[ -n "$FOV_AUTO" ]] && (( ! FOV_GIVEN )); then
-    log "Tracking cg_fov at $CG_FOV_VALUE to hold the rendered FOV at $FOV_AUTO (16:9)."
-else
-    if [[ -n "$FOV_AUTO" ]] && ! CG_FOVSCALE=$(auto_fov_scale "$FOV_AUTO" "$CG_FOV"); then
-        log "Error: --fov-auto $FOV_AUTO with --fov $CG_FOV needs a cg_fovScale outside 0.2 to 2."
-        exit 1
+if [[ -n "$CG_FOV_VALUE" ]]; then
+    if [[ -n "$FOV_AUTO" ]] && (( ! FOV_GIVEN )); then
+        log "Tracking cg_fov at $CG_FOV_VALUE to hold the rendered FOV at $FOV_AUTO (16:9)."
+    elif [[ -n "$FOV_AUTO" ]] && ! CG_FOVSCALE=$(auto_fov_scale "$FOV_AUTO" "$CG_FOV"); then
+        log "Skipping --fov-auto $FOV_AUTO: with --fov $CG_FOV it needs a cg_fovScale outside 0.2 to 2."
+    else
+        if pika freeze --dtype f32 --interval 250 "$PID" "$CG_FOV_VALUE" "$CG_FOV"; then
+            FROZEN_ADDRS+=("$CG_FOV_VALUE")
+            log "Set cg_fov      = $CG_FOV at $CG_FOV_VALUE"
+        else
+            log "Could not freeze cg_fov at $CG_FOV_VALUE."
+        fi
+        if pika freeze --dtype f32 --interval 250 "$PID" "$CG_FOVSCALE_VALUE" "$CG_FOVSCALE"; then
+            FROZEN_ADDRS+=("$CG_FOVSCALE_VALUE")
+            log "Set cg_fovScale = $CG_FOVSCALE at $CG_FOVSCALE_VALUE"
+        else
+            log "Could not freeze cg_fovScale at $CG_FOVSCALE_VALUE."
+        fi
     fi
-    pika freeze --dtype f32 --interval 250 "$PID" "$CG_FOV_VALUE" "$CG_FOV"
-    FROZEN_ADDRS+=("$CG_FOV_VALUE")
-    pika freeze --dtype f32 --interval 250 "$PID" "$CG_FOVSCALE_VALUE" "$CG_FOVSCALE"
-    FROZEN_ADDRS+=("$CG_FOVSCALE_VALUE")
-
-    log "Set cg_fov      = $CG_FOV at $CG_FOV_VALUE"
-    log "Set cg_fovScale = $CG_FOVSCALE at $CG_FOVSCALE_VALUE"
 fi
 
-if [[ "$GAME_EXE" != s1_sp64_ship.exe && "$GAME_EXE" != s1_mp64_ship.exe ]] || prepare_aw_fps; then
-    pika freeze --dtype i32 --interval 250 "$PID" "$COM_MAXFPS_VALUE" "$COM_MAXFPS"
-    FROZEN_ADDRS+=("$COM_MAXFPS_VALUE")
-    log "Set com_maxfps  = $COM_MAXFPS at $COM_MAXFPS_VALUE"
-else
-    log "Skipping com_maxfps because Advanced Warfare's data_validation_allow_drop workaround could not be applied."
+if [[ -n "$CG_FOV_VALUE" ]]; then
+    if [[ "$GAME_EXE" != s1_sp64_ship.exe && "$GAME_EXE" != s1_mp64_ship.exe ]] || prepare_aw_fps; then
+        if pika freeze --dtype i32 --interval 250 "$PID" "$COM_MAXFPS_VALUE" "$COM_MAXFPS"; then
+            FROZEN_ADDRS+=("$COM_MAXFPS_VALUE")
+            log "Set com_maxfps  = $COM_MAXFPS at $COM_MAXFPS_VALUE"
+        else
+            log "Could not freeze com_maxfps at $COM_MAXFPS_VALUE."
+        fi
+    else
+        log "Skipping com_maxfps because Advanced Warfare's data_validation_allow_drop workaround could not be applied."
+    fi
 fi
 
-if [[ -n "$FOV_AUTO" ]] && (( ! FOV_GIVEN )); then
+if [[ -n "$FOV_AUTO" && -n "$CG_FOV_VALUE" ]] && (( ! FOV_GIVEN )); then
     track_fov
 else
     while is_game_running; do
