@@ -206,6 +206,9 @@ STARTED_DAEMON=0
 PIKA_PID=""
 PIKA_LOG=""
 FROZEN_ADDRS=()
+RESTORE_ADDRS=()
+RESTORE_DTYPES=()
+RESTORE_VALUES=()
 CONSOLE_PATCHES=()
 BO3_HOOK=""
 BO3_STUB=""
@@ -260,8 +263,33 @@ if ! pika sessions >/dev/null 2>&1; then
     fi
 fi
 
+# Prints the current value at an address as the given pika dtype
+original_value() {
+    pika read "$PID" "$1" -l 4 --json 2>/dev/null | jq -er ".interpretations.$2"
+}
+
+# Queues a value to be written back when the script exits
+remember_original() {
+    if [[ -n "$3" ]]; then
+        RESTORE_ADDRS+=("$1")
+        RESTORE_DTYPES+=("$2")
+        RESTORE_VALUES+=("$3")
+    else
+        log "Could not read the original value at $1, so it will not be restored."
+    fi
+}
+
+# Freezes a value and queues the value it had before for restoration on exit
+freeze_value() {
+    local addr="$1" dtype="$2" value="$3" original=""
+    original=$(original_value "$addr" "$dtype") || original=""
+    pika freeze --dtype "$dtype" --interval 250 "$PID" "$addr" -- "$value" || return 1
+    FROZEN_ADDRS+=("$addr")
+    remember_original "$addr" "$dtype" "$original"
+}
+
 cleanup() {
-    local addr fps_unfrozen=1
+    local addr i fps_unfrozen=1
     if (( ${#CONSOLE_PATCHES[@]} )) && is_game_running; then
         restore_console
     fi
@@ -285,6 +313,14 @@ cleanup() {
             fps_unfrozen=0
         fi
     done
+
+    if is_game_running; then
+        for i in "${!RESTORE_ADDRS[@]}"; do
+            if ! pika write --dtype "${RESTORE_DTYPES[i]}" "$PID" "${RESTORE_ADDRS[i]}" -- "${RESTORE_VALUES[i]}" >/dev/null 2>&1; then
+                log "Could not restore the original value at ${RESTORE_ADDRS[i]}."
+            fi
+        done
+    fi
 
     if (( ${#BO3_DVAR_VALUE_ADDRS[@]} )) && is_game_running; then
         restore_bo3_dvars
@@ -431,7 +467,6 @@ create_settings_template() {
 # lodbias-model = 10      # r_modelLodBias detail level, 0 to 10 (Black Ops III)
 # dof = 0                 # r_dof_enable, 0 or 1
 # fog = 0                 # r_fog, 0 or 1
-# blur = 0                # r_blur, 0 or higher
 TEMPLATE
     }; then
         log "Warning: could not create the settings file $SETTINGS_FILE."
@@ -994,11 +1029,10 @@ enable_bo3_fov() {
             log 'Error: Black Ops III requires --fov from 60 to 120.'
             return 1
         fi
-        if ! pika freeze --dtype f32 --interval 250 "$PID" "$hip_addr" "$CG_FOV"; then
+        if ! freeze_value "$hip_addr" f32 "$CG_FOV"; then
             log 'Error: could not set the Black Ops III FOV slider.'
             return 1
         fi
-        FROZEN_ADDRS+=("$hip_addr")
         log "Set Black Ops III FOV slider = $CG_FOV at $hip_addr."
         hip="$CG_FOV"
     fi
@@ -1469,8 +1503,7 @@ freeze_visual_dvars() {
                 addr=$(printf '0x%x' $(( field + VALUE_OFFSET )))
                 if is_plausible_value "$name" "$addr" &&
                     [[ "$addr" != "$CG_FOV_VALUE" && "$addr" != "$CG_FOVSCALE_VALUE" && "$addr" != "$COM_MAXFPS_VALUE" ]] &&
-                    pika freeze --dtype "$dtype" --interval 250 "$PID" "$addr" -- "$value"; then
-                    FROZEN_ADDRS+=("$addr")
+                    freeze_value "$addr" "$dtype" "$value"; then
                     log "Set $name = $value at $addr"
                     continue
                 fi
@@ -1489,6 +1522,7 @@ freeze_visual_dvars() {
 # Neither dvar is frozen in this mode.
 track_fov() {
     local base live scale differs
+    remember_original "$CG_FOVSCALE_VALUE" f32 "$(original_value "$CG_FOVSCALE_VALUE" f32 || true)"
     while is_game_running; do
         if base=$(pika read "$PID" "$CG_FOV_VALUE" -l 4 --json 2>/dev/null | jq -er '.interpretations.f32') &&
             awk -v b="$base" 'BEGIN { exit !(b >= 1 && b <= 180) }' &&
@@ -1610,16 +1644,14 @@ if [[ -n "$CG_FOV_VALUE" ]]; then
         log "Skipping --fov-auto $FOV_AUTO: with --fov $CG_FOV it needs a cg_fovScale outside 0.2 to 2."
     else
         if (( FOV_GIVEN )); then
-            if pika freeze --dtype f32 --interval 250 "$PID" "$CG_FOV_VALUE" "$CG_FOV"; then
-                FROZEN_ADDRS+=("$CG_FOV_VALUE")
+            if freeze_value "$CG_FOV_VALUE" f32 "$CG_FOV"; then
                 log "Set cg_fov      = $CG_FOV at $CG_FOV_VALUE"
             else
                 log "Could not freeze cg_fov at $CG_FOV_VALUE."
             fi
         fi
         if [[ -n "$CG_FOVSCALE" ]]; then
-            if pika freeze --dtype f32 --interval 250 "$PID" "$CG_FOVSCALE_VALUE" "$CG_FOVSCALE"; then
-                FROZEN_ADDRS+=("$CG_FOVSCALE_VALUE")
+            if freeze_value "$CG_FOVSCALE_VALUE" f32 "$CG_FOVSCALE"; then
                 log "Set cg_fovScale = $CG_FOVSCALE at $CG_FOVSCALE_VALUE"
             else
                 log "Could not freeze cg_fovScale at $CG_FOVSCALE_VALUE."
@@ -1630,8 +1662,7 @@ fi
 
 if [[ -n "$CG_FOV_VALUE" ]] && (( FPS_GIVEN )); then
     if [[ "$GAME_EXE" != s1_sp64_ship.exe && "$GAME_EXE" != s1_mp64_ship.exe ]] || prepare_aw_fps; then
-        if pika freeze --dtype i32 --interval 250 "$PID" "$COM_MAXFPS_VALUE" "$COM_MAXFPS"; then
-            FROZEN_ADDRS+=("$COM_MAXFPS_VALUE")
+        if freeze_value "$COM_MAXFPS_VALUE" i32 "$COM_MAXFPS"; then
             log "Set com_maxfps  = $COM_MAXFPS at $COM_MAXFPS_VALUE"
         else
             log "Could not freeze com_maxfps at $COM_MAXFPS_VALUE."
