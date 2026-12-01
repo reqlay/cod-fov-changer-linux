@@ -13,10 +13,12 @@ Quality-of-life tweaks for Call of Duty on Linux: FOV, FPS, a console and a few 
 | Modern Warfare 3 (2011) | `iw5sp.exe`, `iw5mp.exe` | Verified |
 | Black Ops II | `t6sp.exe`, `t6mp.exe`, `t6zm.exe` | Experimental |
 | Ghosts | `iw6sp64_ship.exe`, `iw6mp64_ship.exe` | Experimental |
-| Advanced Warfare | `s1_sp64_ship.exe`, `s1_mp64_ship.exe` | Experimental |
+| Advanced Warfare | `s1_sp64_ship.exe`, `s1_mp64_ship.exe` | Verified** |
 | Black Ops III | `BlackOps3.exe` | Verified* |
 
 *Black Ops III is verified only in Zombies.
+
+**Advanced Warfare is verified in Campaign and Multiplayer, not in Exo Zombies.
 
 ## Requirements
 
@@ -32,8 +34,6 @@ Quality-of-life tweaks for Call of Duty on Linux: FOV, FPS, a console and a few 
 ./cod-qol.sh --fov 110 --fps 333
 /path/to/script/cod-qol.sh --fov 90 --fov-scale 1.2 --fps 125 %command%
 ```
-
-A `--` before the game command ends the script's options.
 
 Keep `debug.sh` (for `--debug`) and `bo3-fov.s` (for Black Ops III FOV scaling)
 next to the script.
@@ -90,7 +90,7 @@ the file, and a section can't set both `fov-auto` and `fov-scale`.
 - **Black Ops Multiplayer**: enables slashless input.
 - **Black Ops III**: experimental. Start it after the main menu has loaded and
   close the console before stopping the script.
-- **Black Ops II**: not supported.
+- **Black Ops II**, **Modern Warfare 2** and **Advanced Warfare**: not supported.
 
 ## FOV scaling
 

@@ -224,9 +224,6 @@ BO3_DVAR_FLAGS_ORIG=()
 BO3_DVAR_VALUE_ADDRS=()
 BO3_DVAR_VALUE_ORIG=()
 BO3_DVAR_DTYPES=()
-AW_DROP_ADDR=""
-AW_DROP_ORIGINAL=""
-AW_FPS_ORIGINAL=""
 
 pika() { command pika $([[ "$DEBUG" -eq 1 ]] && echo -v) "$@"; }
 
@@ -289,7 +286,7 @@ freeze_value() {
 }
 
 cleanup() {
-    local addr i fps_unfrozen=1
+    local addr i
     if (( ${#CONSOLE_PATCHES[@]} )) && is_game_running; then
         restore_console
     fi
@@ -308,10 +305,7 @@ cleanup() {
     fi
 
     for addr in "${FROZEN_ADDRS[@]}"; do
-        if ! pika unfreeze "$addr" >/dev/null 2>&1 &&
-            [[ -n "$AW_DROP_ADDR" && "$addr" == "$COM_MAXFPS_VALUE" ]]; then
-            fps_unfrozen=0
-        fi
+        pika unfreeze "$addr" >/dev/null 2>&1 || true
     done
 
     if is_game_running; then
@@ -324,14 +318,6 @@ cleanup() {
 
     if (( ${#BO3_DVAR_VALUE_ADDRS[@]} )) && is_game_running; then
         restore_bo3_dvars
-    fi
-
-    if [[ -n "$AW_DROP_ADDR" ]] && is_game_running; then
-        if [[ "$fps_unfrozen" -eq 0 ]] ||
-            ! pika write --dtype i32 "$PID" "$COM_MAXFPS_VALUE" "$AW_FPS_ORIGINAL" ||
-            ! pika write --dtype i32 "$PID" "$AW_DROP_ADDR" "$AW_DROP_ORIGINAL"; then
-            log "Could not restore Advanced Warfare's original FPS settings."
-        fi
     fi
 
     if [[ "$STARTED_DAEMON" -eq 1 && -n "$PIKA_PID" ]]; then
@@ -1456,8 +1442,8 @@ discover_dvar_addresses() {
     COM_MAXFPS_VALUE=$(printf '0x%x' $(( maxfps_field + VALUE_OFFSET )))
 }
 
-prepare_aw_fps() {
-    local name=data_validation_allow_drop field addr drop fps
+prepare_aw_drop() {
+    local name=data_validation_allow_drop field addr drop
 
     [[ -n "$VALUE_OFFSET" ]] || discover_fov_layout || return 1
     field=$(resolve_dvar_field "$name" "$name" "$VALUE_OFFSET") || return 1
@@ -1466,13 +1452,8 @@ prepare_aw_fps() {
 
     drop=$(read_i32 "$addr") || return 1
     [[ "$drop" == 0 || "$drop" == 1 ]] || return 1
-    fps=$(read_i32 "$COM_MAXFPS_VALUE") || return 1
-    [[ "$fps" =~ ^[0-9]+$ ]] || return 1
 
-    pika write --dtype i32 "$PID" "$addr" 0 || return 1
-    AW_DROP_ADDR="$addr"
-    AW_DROP_ORIGINAL="$drop"
-    AW_FPS_ORIGINAL="$fps"
+    pika write --dtype i32 "$PID" "$addr" 0
 }
 
 # Freezes the optional visual dvars, retrying while the game may still be
@@ -1629,6 +1610,15 @@ else
     fi
 fi
 
+# Advanced Warfare multiplayer drops the player a few seconds after a protected
+# dvar changes unless this is cleared before the first write. It is left cleared
+# on exit because restoring it freezes the game.
+if [[ -n "$CG_FOV_VALUE" && "$GAME_EXE" == s1_mp64_ship.exe ]] &&
+    ! prepare_aw_drop; then
+    log "Error: could not clear data_validation_allow_drop, so no dvar was changed."
+    exit 1
+fi
+
 if [[ -n "$LOD_BIAS" || -n "$LOD_BIAS_MODEL" || -n "$DOF_VALUE" || -n "$FOG_VALUE" || -n "$BLUR_VALUE" ]]; then
     if [[ -n "$VALUE_OFFSET" ]] || discover_fov_layout; then
         freeze_visual_dvars
@@ -1661,14 +1651,10 @@ if [[ -n "$CG_FOV_VALUE" ]]; then
 fi
 
 if [[ -n "$CG_FOV_VALUE" ]] && (( FPS_GIVEN )); then
-    if [[ "$GAME_EXE" != s1_sp64_ship.exe && "$GAME_EXE" != s1_mp64_ship.exe ]] || prepare_aw_fps; then
-        if freeze_value "$COM_MAXFPS_VALUE" i32 "$COM_MAXFPS"; then
-            log "Set com_maxfps  = $COM_MAXFPS at $COM_MAXFPS_VALUE"
-        else
-            log "Could not freeze com_maxfps at $COM_MAXFPS_VALUE."
-        fi
+    if freeze_value "$COM_MAXFPS_VALUE" i32 "$COM_MAXFPS"; then
+        log "Set com_maxfps  = $COM_MAXFPS at $COM_MAXFPS_VALUE"
     else
-        log "Skipping com_maxfps because Advanced Warfare's data_validation_allow_drop workaround could not be applied."
+        log "Could not freeze com_maxfps at $COM_MAXFPS_VALUE."
     fi
 fi
 
