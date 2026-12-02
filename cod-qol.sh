@@ -68,15 +68,16 @@ BO3_DVAR_FLAGS_ORIG=()
 
 # Lookup data for the dvars of the engines before Black Ops III: value type, reset
 # value (- when none is reliable) and the plausible range of the current value.
+# A bool is the low byte of a 32-bit slot whose other bytes hold leftover data.
 declare -A DVAR_SPEC=(
     [cg_fov]="f32 65 1 180"
     [cg_fovScale]="f32 1 0.2 2"
     [com_maxfps]="i32 - 0 1000"
-    [r_dof_enable]="i32 - 0 1"
-    [r_fog]="i32 - 0 1"
+    [r_dof_enable]="bool - 0 1"
+    [r_fog]="bool - 0 1"
     [r_lodBiasRigid]="f32 0 -1000 0"
     [r_lodBiasSkinned]="f32 0 -1000 0"
-    [data_validation_allow_drop]="i32 - 0 1"
+    [data_validation_allow_drop]="bool - 0 1"
 )
 # Keys of the dvars whose addresses are kept in the address file.
 declare -A CACHE_KEY=(
@@ -121,10 +122,12 @@ pika() {
 
 # Prints the value at an address as the given pika dtype.
 read_value() {
-    local len=4
-    [[ "$2" != ?64 ]] || len=8
-    pika read "$PID" "$(printf '0x%x' $(( $1 )))" -l "$len" --json 2>/dev/null |
-        jq -er ".interpretations.$2 // empty"
+    local len=4 dtype=$2 val
+    [[ "$dtype" != ?64 ]] || len=8
+    [[ "$dtype" != bool ]] || dtype=u32
+    val=$(pika read "$PID" "$(printf '0x%x' $(( $1 )))" -l "$len" --json 2>/dev/null |
+        jq -er ".interpretations.$dtype // empty") || return 1
+    if [[ "$2" == bool ]]; then echo $(( val & 0xff )); else echo "$val"; fi
 }
 
 # Succeeds when the number lies between the two bounds, inclusive.
@@ -339,9 +342,18 @@ remember_original() {
 
 # Freezes a value, logs the result and queues the previous value for restoration on exit.
 freeze_value() {
-    local addr="$1" dtype="$2" value="$3" name="$4" original
-    original=$(read_value "$addr" "$dtype") || original=""
-    if ! pika freeze --dtype "$dtype" --interval 250 "$PID" "$addr" -- "$value" >/dev/null; then
+    local addr="$1" dtype="$2" value="$3" name="$4" original word="$3"
+    if [[ "$dtype" == bool ]]; then
+        dtype=u32
+        if ! original=$(read_value "$addr" u32); then
+            log "Could not read $name at $addr."
+            return 1
+        fi
+        word=$(( (original & ~0xff) | value ))
+    else
+        original=$(read_value "$addr" "$dtype") || original=""
+    fi
+    if ! pika freeze --dtype "$dtype" --interval 250 "$PID" "$addr" -- "$word" >/dev/null; then
         log "Could not set $name at $addr."
         return 1
     fi
@@ -1493,10 +1505,11 @@ addr_taken() {
 }
 
 prepare_aw_drop() {
-    local addr
+    local addr word
     [[ -n "$VALUE_OFFSET" ]] || discover_fov_layout || return 1
     addr=$(search_dvar data_validation_allow_drop) || return 1
-    pika write --dtype i32 "$PID" "$addr" 0 >/dev/null
+    word=$(read_value "$addr" u32) || return 1
+    pika write --dtype u32 "$PID" "$addr" "$(( word & ~0xff ))" >/dev/null
 }
 
 # Queues a dvar for lookup with the value it is frozen at. An empty value marks a dvar
