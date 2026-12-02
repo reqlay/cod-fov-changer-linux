@@ -1,85 +1,117 @@
-# COD FOV Changer
+# COD QoL for Linux
 
-Call of Duty FOV and FPS changer for Linux using [pika](https://github.com/delfianto/pika). \
-Currently works on MW2 (2009) and MW3 (2011). For both single- and multiplayer.
+Quality-of-life tweaks for Call of Duty on Linux: FOV, FPS, a console for a few games and a few visual overrides.  
+It uses [pika](https://github.com/delfianto/pika) to patch the running game.
+
+## Supported games
+
+| Game | Executables | Status |
+|------|-------------|--------|
+| Call of Duty 4 | `iw3sp.exe`, `iw3mp.exe` | Experimental |
+| World at War | `CoDWaW.exe`, `CoDWaWmp.exe` | Verified |
+| Modern Warfare 2 (2009) | `iw4sp.exe`, `iw4mp.exe` | Verified |
+| Black Ops | `BlackOps.exe`, `BlackOpsMP.exe` | Verified |
+| Modern Warfare 3 (2011) | `iw5sp.exe`, `iw5mp.exe` | Verified |
+| Black Ops II | `t6sp.exe`, `t6mp.exe`, `t6zm.exe` | Experimental |
+| Ghosts | `iw6sp64_ship.exe`, `iw6mp64_ship.exe` | Verified |
+| Advanced Warfare | `s1_sp64_ship.exe`, `s1_mp64_ship.exe` | Verified** |
+| Black Ops III | `BlackOps3.exe` | Verified* |
+
+*Black Ops III is verified only in Zombies.
+
+**Advanced Warfare is verified only in Campaign and Multiplayer.
 
 ## Requirements
 
-- Linux, with the game running under Wine/Proton
-- [`pika`](https://github.com/delfianto/pika) installed and on `PATH`
-- `jq` (used to parse `pika read --json` output)
-- `bash`
+- A supported game running under Wine or Proton
+- [pika](https://github.com/delfianto/pika) or [this fork](https://github.com/reqlay/pika) on `PATH` (see Black Ops III)
+- `jq` and `bash`
+- `flock`, for the console patches and the per-game instance lock
+- GNU binutils and `gawk`, for Black Ops III FOV scaling
 
 ## Usage
 
-**Standalone** - run after the game's exe is already up:
-
+Standalone
 ```bash
-./cod-fov-changer.sh --fov 110 --fps 333
+/path/to/script/cod-qol.sh --fov 90 --fov-scale 1.2 --fps 125
+```
+Wrapper
+```bash
+/path/to/script/cod-qol.sh --fov 80 --fov-auto 120 --fps 250 -- %command%
 ```
 
-**Wrapper** - use in launch options:
-
-```
-/path/to/script/cod-fov-changer.sh --fov 90 --fovscale 1.2 --fps 125 %command%
-```
-
-`--debug` requires `debug.sh` to be present alongside `cod-fov-changer.sh`
-(i.e. a full checkout of this repo, not just the standalone script file).
+Keep `debug.sh` (for `--debug`) and `bo3-fov.s` (for Black Ops III FOV scaling)
+next to the script.
 
 ### Flags
 
-| Flag                 | Controls        | Default |
-|----------------------|------------------|---------|
-| `--fov`              | `cg_fov`         | `90.0`  |
-| `--fovscale`         | `cg_fovScale`    | `1.0`   |
-| `--fps`              | `com_maxfps`     | `250`   |
-| `--force-config`     | use the saved config's addresses directly, with no validity check | off |
-| `--config-file <path>` | read/write the config at this path instead of the default | off |
+| Flag | Values | Controls |
+|------|--------|----------|
+| `--fov` | decimal, 1 to 180 | Base `cg_fov` (hip-fire FOV) |
+| `--fov-auto` | decimal, 60 to 120 | Target horizontal FOV at 16:9 |
+| `--fov-scale` | decimal, 0.2 to 2 | `cg_fovScale` |
+| `--fps` | integer, 0 to 1000 | `com_maxfps` |
+| `--lodbias` | decimal, -1000 to 0 | `r_lodBiasRigid` and `r_lodBiasSkinned` |
+| `--lodbias-model` | decimal, 0 to 10 | `r_modelLodBias` |
+| `--dof` | `0` or `1` | `r_dof_enable` |
+| `--fog` | `0` or `1` | `r_fog` |
+| `--console` | none | Stock console (see Console) |
+| `--trust-addresses` | none | Use the saved addresses without checking them |
+| `--address-file` | path | Address cache location (default `~/.cache/cod-qol/addresses.conf`) |
 
-## How it works
+Black Ops III differs on several flags (see Black Ops III).
 
-1. In wrapper mode, starts the script with the game then waits for it to show up in `pika ps`. 
-   In standalone mode, the game needs to already be running.
-2. Starts a `pika serve` daemon at its default socket
-   (`/tmp/pika.sock`) if one isn't already reachable there.
-3. Locates `cg_fov`/`cg_fovScale`/`com_maxfps`'s live addresses: uses the
-   saved config if one exists and its values still look plausible,
-   otherwise pattern-scans the game's memory (see "Dynamic address
-   discovery" below) and saves the result for next time - unless
-   `--force-config` was passed (see "Saved address config").
-4. Freezes all three values via `pika freeze`, which rewrites each one
-   every 250ms in the daemon for as long as the game runs.
+### Settings file
 
-## Dynamic address discovery
+`~/.config/cod-qol/settings.conf`, with one section per game executable. Keys
+are the flag names without `--`.  
+Command-line flags override the file.
 
-Scans are restricted to memory mapped from the game's own process via `pika maps`.
+```ini
+[BlackOps3.exe]
+fov-auto = 105
+console = 1
 
-1. AOB-scans process memory for the dvar's ASCII name (e.g. `cg_fov`)
-   to find where the name string itself lives.
-2. AOB-scans for an 8-byte pointer value equal to that address, to find
-   the `dvar_t` struct field that references it.
-3. For `cg_fov` only: probes a small offset window from that field for
-   its known default value (`65.0`) to calibrate the byte offset
-   from that field to the dvar's live value - the same struct-layout
-   offset applies to every dvar, so it's derived once and reused.
-4. Repeats steps 1-2 for `cg_fovScale`/`com_maxfps` and applies the same
-   offset to each.
+[iw5mp.exe]
+fov = 100
+fps = 300
+```
 
-If discovery fails, it retries every 3 seconds for up to 2 minutes before giving up.
+The flags `--trust-addresses`, `--address-file` and `--debug` can't be set in the file,  
+and a section can't set both `fov-auto` and `fov-scale`.
 
-## Config
+## Console
 
-Once addresses are found they are saved to 
-`${XDG_CONFIG_HOME:-$HOME/.config}/cod-fov-changer.conf` overridable with `--config-file <path>` 
-and reused on subsequent runs instead of re-scanning.
+The console patches change game code at fixed addresses, so after a game update
+they stop with an error and change nothing.  
 
-- **Default**: if the config has a section for the current binary and all
-  three addresses in it read back a plausible value for their dvar
-  (`config_values_plausible`, e.g. `cg_fov` between 1 and 180), use them
-  directly, skipping discovery. Otherwise (missing, incomplete, or a value
-  out of range) fall back to full discovery as normal, and save the fresh
-  result on success.
-- **`--force-config`**: use the saved config directly with no validity
-  check at all - errors out if there's no usable section for the current
-  binary yet.
+Console is added to:
+
+- **Black Ops** (Campaign, Zombies)
+- **Modern Warfare 3** (Multiplayer)
+- **Black Ops III**
+
+Modern Warfare 2, Modern Warfare 3 (Campaign), Black Ops II, Ghosts and
+Advanced Warfare are not supported.  
+Slashless input for consoles are patched automatically without console flag.
+
+## FOV scaling
+
+`--fov-auto` approximates the Affected ADS setting of newer titles by setting
+`cg_fovScale` from the base `cg_fov`  
+and a target horizontal FOV at 16:9. It follows `cg_fov` as you change it in game, 
+unless `--fov` locks the base.
+
+## Black Ops III
+
+Supported build: [24784313](https://steamdb.info/patchnotes/24784313/). 
+After a game update, the code patches below stop with an error and change nothing.
+
+- `--lodbias` sets the rigid dvar only, and `--lodbias-model` exists only here.
+
+The console, ADS depth of field and FOV scaling patch game code, so the script
+disables Arxan's integrity checks first.  
+This is skipped if [T7 Patch](https://github.com/Scroptss/T7Patch) is used.
+
+Disabling the checks without [T7 Patch](https://github.com/Scroptss/T7Patch) needs pika with `patch-batch` and `restore-batch` with `--suspend`,  
+which [this fork](https://github.com/reqlay/pika) provides. Everything else works with upstream pika.
