@@ -26,7 +26,7 @@ It uses [pika](https://github.com/delfianto/pika) to patch the running game.
 - A supported game running under Wine or Proton
 - [pika](https://github.com/delfianto/pika) or [this fork](https://github.com/reqlay/pika) on `PATH` (see Black Ops III)
 - `jq` and `bash`
-- `flock`, for the console patches and the per-game instance lock
+- `flock`, for the per-game instance lock
 - GNU binutils and `gawk`, for Black Ops III FOV scaling
 
 ## Usage
@@ -58,7 +58,9 @@ next to the script.
 | `--console` | none | Stock console (see Console) |
 | `--trust-addresses` | none | Use the saved addresses without checking them |
 | `--address-file` | path | Address cache location (default `~/.cache/cod-qol/addresses.conf`) |
+| `--debug` | none | Verbose log in `$XDG_RUNTIME_DIR`, followed in a terminal in wrapper mode |
 
+An unknown flag or an invalid value prints an error and is skipped, and the other flags still apply.  
 Black Ops III differs on several flags (see Black Ops III).
 
 ### Settings file
@@ -77,8 +79,9 @@ fov = 100
 fps = 300
 ```
 
-The flags `--trust-addresses`, `--address-file` and `--debug` can't be set in the file,  
-and a section can't set both `fov-auto` and `fov-scale`.
+The flags `--trust-addresses`, `--address-file` and `--debug` can't be set in the file.  
+An invalid entry is skipped the same way as a flag, and a section that sets both
+`fov-auto` and `fov-scale` uses `fov-scale`.
 
 ## Console
 
@@ -87,13 +90,14 @@ they stop with an error and change nothing.
 
 Console is added to:
 
+- **World at War** (Multiplayer)
 - **Black Ops** (Campaign, Zombies)
 - **Modern Warfare 3** (Multiplayer)
 - **Black Ops III**
 
 Modern Warfare 2, Modern Warfare 3 (Campaign), Black Ops II, Ghosts and
 Advanced Warfare are not supported.  
-Slashless input for consoles are patched automatically without console flag.
+Slashless console input is patched automatically without `--console`.
 
 ## FOV scaling
 
@@ -105,9 +109,10 @@ unless `--fov` locks the base.
 ## Black Ops III
 
 Supported build: [24784313](https://steamdb.info/patchnotes/24784313/). 
-After a game update, the code patches below stop with an error and change nothing.
 
+- `--fov` takes 60 to 120 and sets the in-game slider.
 - `--lodbias` sets the rigid dvar only, and `--lodbias-model` exists only here.
+- `--fps` and `--trust-addresses` are ignored.
 
 The console, ADS depth of field and FOV scaling patch game code, so the script
 disables Arxan's integrity checks first.  

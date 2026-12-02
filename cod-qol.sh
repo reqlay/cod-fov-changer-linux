@@ -19,6 +19,9 @@ TRUST_ADDRESSES=0
 ADDRESS_FILE_OVERRIDE=""
 DEBUG=0
 OPT_SHIFT=0
+OPT_ERROR=""
+OPTION_ERRORS=()
+GAME_CMD=()
 GAME_EXES=(
     iw3sp.exe iw3mp.exe
     CoDWaW.exe CoDWaWmp.exe
@@ -31,6 +34,73 @@ GAME_EXES=(
     BlackOps3.exe
 )
 
+SETTINGS_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/cod-qol/settings.conf"
+SETTING_KEYS=(fov fov-scale fov-auto fps lodbias lodbias-model dof fog console)
+ADDRESS_FILE=""
+
+DEBUG_LOG=""
+DEBUG_TERM_PID=""
+GAME_PID=""
+PID=""
+GAME_EXE=""
+STARTED_DAEMON=0
+PIKA_PID=""
+PIKA_LOG=""
+
+FROZEN_ADDRS=()
+RESTORE_ADDRS=()
+RESTORE_DTYPES=()
+RESTORE_VALUES=()
+CONSOLE_PATCHES=()
+
+BO3_HOOK=""
+BO3_STUB=""
+BO3_ADS_DOF_PATCH=""
+BO3_INTEGRITY_ADDRS=()
+BO3_INTEGRITY_FOREIGN=0
+BO3_FOV_TARGET=""
+BO3_FOV_HIP_ADDR=""
+BO3_FOV_SCALE_ADDR=""
+BO3_FOV_LAST_HIP=""
+BO3_FOV_SCALE_PATCHED=0
+BO3_DVAR_FLAGS_ADDRS=()
+BO3_DVAR_FLAGS_ORIG=()
+
+# Lookup data for the dvars of the engines before Black Ops III: value type, reset
+# value (- when none is reliable) and the plausible range of the current value.
+declare -A DVAR_SPEC=(
+    [cg_fov]="f32 65 1 180"
+    [cg_fovScale]="f32 1 0.2 2"
+    [com_maxfps]="i32 - 0 1000"
+    [r_dof_enable]="i32 - 0 1"
+    [r_fog]="i32 - 0 1"
+    [r_lodBiasRigid]="f32 0 -1000 0"
+    [r_lodBiasSkinned]="f32 0 -1000 0"
+    [data_validation_allow_drop]="i32 - 0 1"
+)
+# Keys of the dvars whose addresses are kept in the address file.
+declare -A CACHE_KEY=(
+    [cg_fov]=CG_FOV_VALUE
+    [cg_fovScale]=CG_FOVSCALE_VALUE
+    [com_maxfps]=COM_MAXFPS_VALUE
+)
+declare -A CACHED_ADDR=()
+declare -A DVAR_ADDR=()
+declare -A DVAR_VALUE=()
+PENDING=()
+TRACK_FOV=0
+AW_DROP_CLEARED=0
+MODULE_START=""
+MODULE_END=""
+PTR_SIZE=""
+FOV_FIELD=""
+VALUE_OFFSET=""
+
+# Dvars can be unregistered until the game is past its main menu (singleplayer
+# creates cg_fov's dvar_t only once a level is loaded), so lookups are retried.
+LOOKUP_INTERVAL=3
+LOOKUP_TIMEOUT=120
+
 # Writes to stderr because several functions return data on stdout.
 log() {
     echo "[cod-qol] $*" >&2
@@ -41,15 +111,37 @@ debug() {
     echo "[cod-qol:debug] $*" >&2
 }
 
+pika() {
+    if [[ "$DEBUG" -eq 1 ]]; then
+        command pika -v "$@"
+    else
+        command pika "$@"
+    fi
+}
+
+# Prints the value at an address as the given pika dtype.
+read_value() {
+    local len=4
+    [[ "$2" != ?64 ]] || len=8
+    pika read "$PID" "$(printf '0x%x' $(( $1 )))" -l "$len" --json 2>/dev/null |
+        jq -er ".interpretations.$2 // empty"
+}
+
+# Succeeds when the number lies between the two bounds, inclusive.
+in_range() {
+    awk -v v="$1" -v lo="$2" -v hi="$3" 'BEGIN { exit !(v >= lo && v <= hi) }'
+}
+
 # Parses one option from the arguments and sets OPT_SHIFT to the number of
-# arguments it consumed, or 0 if the first argument is not an option.
+# arguments it consumed, or 0 if the first argument is not an option. Returns 1
+# with the reason in OPT_ERROR when the value is invalid.
 parse_option() {
     case "$1" in
         --fov)
             if [[ ! "${2:-}" =~ ^([0-9]+([.][0-9]*)?|[.][0-9]+)$ ]] ||
-                ! awk -v v="$2" 'BEGIN { exit !(v >= 1 && v <= 180) }'; then
-                log "Error: $1 requires a decimal number from 1 to 180."
-                exit 1
+                ! in_range "$2" 1 180; then
+                OPT_ERROR="requires a decimal number from 1 to 180"
+                return 1
             fi
             CG_FOV="$2"
             FOV_GIVEN=1
@@ -57,13 +149,13 @@ parse_option() {
             ;;
         --fovscale|--fov-scale)
             if [[ "${2:-}" == auto ]]; then
-                log "Error: --fov-scale auto was replaced by --fov-auto <target FOV>."
-                exit 1
+                OPT_ERROR="no longer accepts auto, use --fov-auto <target FOV> instead"
+                return 1
             fi
             if [[ ! "${2:-}" =~ ^([0-9]+([.][0-9]*)?|[.][0-9]+)$ ]] ||
-                ! awk -v v="$2" 'BEGIN { exit !(v >= 0.2 && v <= 2) }'; then
-                log "Error: $1 requires a decimal number from 0.2 to 2."
-                exit 1
+                ! in_range "$2" 0.2 2; then
+                OPT_ERROR="requires a decimal number from 0.2 to 2"
+                return 1
             fi
             CG_FOVSCALE="$2"
             FOV_SCALE_GIVEN=1
@@ -71,17 +163,17 @@ parse_option() {
             ;;
         --fov-auto)
             if [[ ! "${2:-}" =~ ^[0-9]+([.][0-9]*)?$ ]] ||
-                ! awk -v v="$2" 'BEGIN { exit !(v >= 60 && v <= 120) }'; then
-                log "Error: $1 requires a 16:9 horizontal FOV from 60 to 120."
-                exit 1
+                ! in_range "$2" 60 120; then
+                OPT_ERROR="requires a 16:9 horizontal FOV from 60 to 120"
+                return 1
             fi
             FOV_AUTO="$2"
             OPT_SHIFT=2
             ;;
         --fps)
             if [[ ! "${2:-}" =~ ^[0-9]+$ ]] || (( 10#$2 > 1000 )); then
-                log "Error: $1 requires an integer from 0 to 1000."
-                exit 1
+                OPT_ERROR="requires an integer from 0 to 1000"
+                return 1
             fi
             COM_MAXFPS="$2"
             FPS_GIVEN=1
@@ -89,18 +181,18 @@ parse_option() {
             ;;
         --lodbias)
             if [[ ! "${2:-}" =~ ^-?([0-9]+([.][0-9]*)?|[.][0-9]+)$ ]] ||
-                ! awk -v v="$2" 'BEGIN { exit !(v >= -1000 && v <= 0) }'; then
-                log "Error: $1 requires a decimal number from -1000 to 0."
-                exit 1
+                ! in_range "$2" -1000 0; then
+                OPT_ERROR="requires a decimal number from -1000 to 0"
+                return 1
             fi
             LOD_BIAS="$2"
             OPT_SHIFT=2
             ;;
         --lodbias-model)
             if [[ ! "${2:-}" =~ ^([0-9]+([.][0-9]*)?|[.][0-9]+)$ ]] ||
-                ! awk -v v="$2" 'BEGIN { exit !(v >= 0 && v <= 10) }'; then
-                log "Error: $1 requires a decimal number from 0 to 10."
-                exit 1
+                ! in_range "$2" 0 10; then
+                OPT_ERROR="requires a decimal number from 0 to 10"
+                return 1
             fi
             LOD_BIAS_MODEL="$2"
             OPT_SHIFT=2
@@ -111,16 +203,16 @@ parse_option() {
             ;;
         --dof)
             if [[ "${2:-}" != 0 && "${2:-}" != 1 ]]; then
-                log "Error: $1 requires 0 or 1."
-                exit 1
+                OPT_ERROR="requires 0 or 1"
+                return 1
             fi
             DOF_VALUE="$2"
             OPT_SHIFT=2
             ;;
         --fog)
             if [[ "${2:-}" != 0 && "${2:-}" != 1 ]]; then
-                log "Error: $1 requires 0 or 1."
-                exit 1
+                OPT_ERROR="requires 0 or 1"
+                return 1
             fi
             FOG_VALUE="$2"
             OPT_SHIFT=2
@@ -130,6 +222,10 @@ parse_option() {
             OPT_SHIFT=1
             ;;
         --address-file)
+            if [[ -z "${2:-}" ]]; then
+                OPT_ERROR="requires a path"
+                return 1
+            fi
             ADDRESS_FILE_OVERRIDE="$2"
             OPT_SHIFT=2
             ;;
@@ -143,24 +239,43 @@ parse_option() {
     esac
 }
 
-while [[ $# -gt 0 ]]; do
-    parse_option "$@"
-    if (( ! OPT_SHIFT )); then
-        if [[ "$1" == -- ]]; then
+# Parses the options and keeps the remaining arguments as the game command. An unknown
+# option or invalid value is skipped and queued in OPTION_ERRORS. A rejected value is
+# consumed unless it starts with --, and an unknown option consumes a following number.
+parse_args() {
+    while [[ $# -gt 0 ]]; do
+        if ! parse_option "$@"; then
+            if [[ $# -ge 2 && "$2" != --* ]]; then
+                OPTION_ERRORS+=("Error: $1 $OPT_ERROR (got '$2'); skipping it.")
+                shift 2
+            else
+                OPTION_ERRORS+=("Error: $1 $OPT_ERROR; skipping it.")
+                shift
+            fi
+        elif (( OPT_SHIFT )); then
+            shift "$OPT_SHIFT"
+        elif [[ "$1" == -- ]]; then
             shift
+            break
         elif [[ "$1" == --* ]]; then
-            log "Error: unknown option $1."
-            exit 1
+            if [[ "${2:-}" =~ ^-?[0-9.]+$ ]]; then
+                OPTION_ERRORS+=("Error: unknown option $1 $2; skipping it.")
+                shift 2
+            else
+                OPTION_ERRORS+=("Error: unknown option $1; skipping it.")
+                shift
+            fi
+        else
+            break
         fi
-        break
-    fi
-    shift "$OPT_SHIFT"
-done
+    done
+    GAME_CMD=("$@")
 
-if [[ -n "$FOV_AUTO" ]] && (( FOV_SCALE_GIVEN )); then
-    log "Error: --fov-auto cannot be combined with --fov-scale."
-    exit 1
-fi
+    if [[ -n "$FOV_AUTO" ]] && (( FOV_SCALE_GIVEN )); then
+        OPTION_ERRORS+=("Error: --fov-auto cannot be combined with --fov-scale; skipping --fov-auto.")
+        FOV_AUTO=""
+    fi
+}
 
 # Computes the cg_fovScale that renders the 16:9 target at the given base cg_fov.
 # The legacy engines render a 4:3 horizontal angle of cg_fov * cg_fovScale.
@@ -177,48 +292,11 @@ auto_fov_scale() {
     }'
 }
 
-DEBUG_LOG=""
-DEBUG_TERM_PID=""
-
-if [[ "$DEBUG" -eq 1 ]]; then
-    source "$(dirname "${BASH_SOURCE[0]}")/debug.sh"
-    start_debug_output "$@"
-fi
-
-GAME_PID=""
-
-if [[ $# -gt 0 ]]; then
-    "$@" &
-    GAME_PID=$!
-    log "Launched game (PID $GAME_PID), waiting for a recognized Call of Duty executable..."
-fi
-
-STARTED_DAEMON=0
-PIKA_PID=""
-PIKA_LOG=""
-FROZEN_ADDRS=()
-RESTORE_ADDRS=()
-RESTORE_DTYPES=()
-RESTORE_VALUES=()
-CONSOLE_PATCHES=()
-BO3_HOOK=""
-BO3_STUB=""
-BO3_ADS_DOF_PATCH=""
-BO3_INTEGRITY_ADDRS=()
-BO3_INTEGRITY_FOREIGN=0
-BO3_FOV_TARGET=""
-BO3_FOV_HIP_ADDR=""
-BO3_FOV_SCALE_ADDR=""
-BO3_FOV_LAST_HIP=""
-BO3_DVAR_FLAGS_ADDRS=()
-BO3_DVAR_FLAGS_ORIG=()
-BO3_DVAR_VALUE_ADDRS=()
-BO3_DVAR_VALUE_ORIG=()
-BO3_DVAR_DTYPES=()
-
-pika() { command pika $([[ "$DEBUG" -eq 1 ]] && echo -v) "$@"; }
-
-if ! pika sessions >/dev/null 2>&1; then
+# Starts a pika daemon unless one is already reachable.
+start_pika() {
+    if pika sessions >/dev/null 2>&1; then
+        return 0
+    fi
     PIKA_LOG=$(mktemp)
 
     # Keep the daemon alive when the launcher signals the script's process group
@@ -230,30 +308,22 @@ if ! pika sessions >/dev/null 2>&1; then
     PIKA_PID=$!
     STARTED_DAEMON=1
 
+    local _
     for _ in {1..50}; do
         if pika sessions >/dev/null 2>&1; then
-            break
+            return 0
         fi
-
         if ! kill -0 "$PIKA_PID" 2>/dev/null; then
             log "pika serve exited unexpectedly:"
             cat "$PIKA_LOG"
             exit 1
         fi
-
         sleep 0.1
     done
 
-    if ! pika sessions >/dev/null 2>&1; then
-        log "Pika daemon did not become ready."
-        cat "$PIKA_LOG"
-        exit 1
-    fi
-fi
-
-# Prints the current value at an address as the given pika dtype
-original_value() {
-    pika read "$PID" "$1" -l 4 --json 2>/dev/null | jq -er ".interpretations.$2"
+    log "Pika daemon did not become ready."
+    cat "$PIKA_LOG"
+    exit 1
 }
 
 # Queues a value to be written back when the script exits
@@ -267,19 +337,23 @@ remember_original() {
     fi
 }
 
-# Freezes a value and queues the value it had before for restoration on exit
+# Freezes a value, logs the result and queues the previous value for restoration on exit.
 freeze_value() {
-    local addr="$1" dtype="$2" value="$3" original=""
-    original=$(original_value "$addr" "$dtype") || original=""
-    pika freeze --dtype "$dtype" --interval 250 "$PID" "$addr" -- "$value" || return 1
+    local addr="$1" dtype="$2" value="$3" name="$4" original
+    original=$(read_value "$addr" "$dtype") || original=""
+    if ! pika freeze --dtype "$dtype" --interval 250 "$PID" "$addr" -- "$value" >/dev/null; then
+        log "Could not set $name at $addr."
+        return 1
+    fi
     FROZEN_ADDRS+=("$addr")
     remember_original "$addr" "$dtype" "$original"
+    log "Set $name = $value at $addr."
 }
 
 cleanup() {
     local addr i
     if (( ${#CONSOLE_PATCHES[@]} )) && is_game_running; then
-        restore_console
+        restore_console || true
     fi
     if [[ -n "$BO3_STUB" ]] && is_game_running; then
         restore_bo3_fov || true
@@ -307,8 +381,8 @@ cleanup() {
         done
     fi
 
-    if (( ${#BO3_DVAR_VALUE_ADDRS[@]} )) && is_game_running; then
-        restore_bo3_dvars
+    if (( ${#BO3_DVAR_FLAGS_ADDRS[@]} )) && is_game_running; then
+        restore_bo3_flags
     fi
 
     if [[ "$STARTED_DAEMON" -eq 1 && -n "$PIKA_PID" ]]; then
@@ -320,14 +394,6 @@ cleanup() {
         rm -f "$PIKA_LOG"
     fi
 }
-
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-trap 'exit 129' HUP
-
-PID=""
-GAME_EXE=""
 
 find_game() {
     pika ps | awk -v exes="${GAME_EXES[*]}" '
@@ -346,49 +412,47 @@ is_game_running() {
     '
 }
 
-if [[ -z "$GAME_PID" ]]; then
-    match=$(find_game)
-    PID="${match%% *}"
-    GAME_EXE="${match#* }"
-
-    if [[ -z "${PID:-}" ]]; then
-        log "No recognized Call of Duty executable is running."
-        exit 1
+# Sets PID and GAME_EXE from the running game. In wrapper mode it waits for the
+# launched command to start a recognized executable.
+attach_game() {
+    local match
+    if [[ -z "$GAME_PID" ]]; then
+        match=$(find_game)
+        PID="${match%% *}"
+        GAME_EXE="${match#* }"
+        if [[ -z "$PID" ]]; then
+            log "No recognized Call of Duty executable is running."
+            exit 1
+        fi
+        log "Found $GAME_EXE with PID $PID"
+        return 0
     fi
 
-    log "Found $GAME_EXE with PID $PID"
-else
     while :; do
         match=$(find_game 2>/dev/null) || true
         PID="${match%% *}"
         GAME_EXE="${match#* }"
-
         if [[ -n "$PID" ]]; then
             break
         fi
-
         if ! kill -0 "$GAME_PID" 2>/dev/null; then
             log "Game process exited before a recognized Call of Duty executable was detected."
             wait "$GAME_PID" 2>/dev/null
             exit $?
         fi
-
         sleep 1
     done
-
     log "Found $GAME_EXE with PID $PID"
-
     sleep 5
-fi
+}
 
-# One instance per game; the kernel releases the lock on exit.
-if ! { exec {INSTANCE_LOCK_FD}<>"${XDG_RUNTIME_DIR:-/tmp}/cod-qol-$GAME_EXE.lock" && flock -n "$INSTANCE_LOCK_FD"; }; then
-    log "Error: another cod-qol instance is already attached to $GAME_EXE."
-    exit 1
-fi
-
-SETTINGS_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/cod-qol/settings.conf"
-SETTING_KEYS=(fov fov-scale fov-auto fps lodbias lodbias-model dof fog console)
+# Takes the per-game lock, which the kernel releases when the script exits.
+lock_instance() {
+    if ! { exec {INSTANCE_LOCK_FD}<>"${XDG_RUNTIME_DIR:-/tmp}/cod-qol-$GAME_EXE.lock" && flock -n "$INSTANCE_LOCK_FD"; }; then
+        log "Error: another cod-qol instance is already attached to $GAME_EXE."
+        exit 1
+    fi
+}
 
 # Prints "key<TAB>value" for each entry of one section of the settings file.
 settings_section() {
@@ -471,8 +535,8 @@ apply_saved_settings() {
         saved[$key]=$value
     done < <(settings_section "$GAME_EXE")
     if [[ -v saved[fov-auto] && -v saved[fov-scale] ]]; then
-        log "Error: [$GAME_EXE] in $SETTINGS_FILE sets both fov-auto and fov-scale."
-        exit 1
+        log "Error: [$GAME_EXE] in $SETTINGS_FILE sets both fov-auto and fov-scale; skipping fov-auto."
+        unset 'saved[fov-auto]'
     fi
     for key in "${SETTING_KEYS[@]}"; do
         [[ -v saved[$key] ]] || continue
@@ -480,8 +544,8 @@ apply_saved_settings() {
         value=${saved[$key]}
         if [[ "$key" == console ]]; then
             if [[ "$value" != 0 && "$value" != 1 ]]; then
-                log "Error: invalid setting $key=$value in $SETTINGS_FILE."
-                exit 1
+                log "Error: $key in [$GAME_EXE] of $SETTINGS_FILE requires 0 or 1 (got '$value'); skipping it."
+                continue
             fi
             if [[ "$value" == 1 ]]; then
                 ENABLE_CONSOLE=1
@@ -489,43 +553,16 @@ apply_saved_settings() {
             fi
             continue
         fi
-        if ! ( parse_option "--$key" "$value" ); then
-            log "Error: invalid setting $key=$value in $SETTINGS_FILE."
-            exit 1
+        if ! parse_option "--$key" "$value"; then
+            log "Error: $key in [$GAME_EXE] of $SETTINGS_FILE $OPT_ERROR (got '$value'); skipping it."
+            continue
         fi
-        parse_option "--$key" "$value"
         applied+=("--$key $value")
     done
     if (( ${#applied[@]} )); then
         log "Applied saved settings from $SETTINGS_FILE: ${applied[*]}"
     fi
 }
-
-apply_saved_settings
-
-# Slashless input is applied without --console on the multiplayer executables.
-case "$GAME_EXE" in
-    BlackOpsMP.exe|CoDWaWmp.exe|iw5mp.exe) ENABLE_CONSOLE=1 ;;
-esac
-
-if [[ -z "$CG_FOV$CG_FOVSCALE$FOV_AUTO$COM_MAXFPS$LOD_BIAS$LOD_BIAS_MODEL$DOF_VALUE$FOG_VALUE" ]] &&
-    (( ! ENABLE_CONSOLE )); then
-    log "No settings to apply. Pass options or add a settings file (see the README)."
-    [[ -n "$GAME_PID" ]] || exit 1
-    while is_game_running; do sleep 1; done
-    wait "$GAME_PID" 2>/dev/null
-    exit $?
-fi
-
-if [[ -n "$FOV_AUTO" && "$GAME_EXE" != BlackOps3.exe ]]; then
-    if (( FOV_GIVEN )); then
-        log "Auto FOV $FOV_AUTO (16:9) for $GAME_EXE uses cg_fov=$CG_FOV."
-    else
-        log "Auto FOV $FOV_AUTO (16:9) for $GAME_EXE tracks the live cg_fov."
-    fi
-fi
-
-ADDRESS_FILE="${ADDRESS_FILE_OVERRIDE:-${XDG_CACHE_HOME:-$HOME/.cache}/cod-qol/addresses.conf}"
 
 # Config sections are keyed by process name (e.g. "[iw4mp.exe]") so one
 # file can hold addresses for multiple binaries/games without collision.
@@ -537,22 +574,25 @@ config_section() {
     ' "$ADDRESS_FILE"
 }
 
-load_config() {
-    [[ -f "$ADDRESS_FILE" ]] || return 1
-
-    CG_FOV_VALUE="" CG_FOVSCALE_VALUE="" COM_MAXFPS_VALUE=""
-    # shellcheck disable=SC1090
-    source <(config_section) 2>/dev/null || return 1
-
-    [[ -n "$CG_FOV_VALUE" && -n "$CG_FOVSCALE_VALUE" && -n "$COM_MAXFPS_VALUE" ]]
+# Reads the saved addresses of the game's section into CACHED_ADDR.
+load_cache() {
+    [[ -f "$ADDRESS_FILE" ]] || return 0
+    local key value name
+    while IFS='=' read -r key value; do
+        [[ "$value" =~ ^0x[0-9a-fA-F]+$ ]] || continue
+        for name in "${!CACHE_KEY[@]}"; do
+            if [[ "${CACHE_KEY[$name]}" == "$key" ]]; then
+                CACHED_ADDR[$name]=$value
+            fi
+        done
+    done < <(config_section)
 }
 
-# Only call after a verified discover_dvar_addresses success,
-# not after --trust-addresses, which doesn't confirm this build's address.
-save_config() {
+# Records a discovered address and rewrites the game's section of the address file.
+save_address() {
+    local name tmp
+    CACHED_ADDR[$1]=$2
     mkdir -p "$(dirname "$ADDRESS_FILE")"
-
-    local tmp
     tmp=$(mktemp)
 
     if [[ -f "$ADDRESS_FILE" ]]; then
@@ -565,48 +605,18 @@ save_config() {
 
     {
         echo "[$GAME_EXE]"
-        echo "CG_FOV_VALUE=$CG_FOV_VALUE"
-        echo "CG_FOVSCALE_VALUE=$CG_FOVSCALE_VALUE"
-        echo "COM_MAXFPS_VALUE=$COM_MAXFPS_VALUE"
+        for name in cg_fov cg_fovScale com_maxfps; do
+            if [[ -v CACHED_ADDR[$name] ]]; then
+                echo "${CACHE_KEY[$name]}=${CACHED_ADDR[$name]}"
+            fi
+        done
     } >> "$tmp"
 
     mv "$tmp" "$ADDRESS_FILE"
-    log "Saved discovered addresses to $ADDRESS_FILE (section [$GAME_EXE])"
+    log "Saved the $1 address to $ADDRESS_FILE (section [$GAME_EXE])."
 }
 
-# A wrong address can still read successfully
-# a manually-corrupted config with addresses that read fine but weren't
-# actually the right dvars can crash the game once the dvar values are frozen.
-is_plausible_value() {
-    local dvar="$1" addr="$2" dtype="f32" val
-
-    case "$dvar" in
-        com_maxfps|data_validation_allow_drop|r_dof_enable|r_fog) dtype="i32" ;;
-    esac
-
-    val=$(pika read "$PID" "$addr" -l 4 --json 2>/dev/null | jq -r ".interpretations.${dtype} // empty") || return 1
-    [[ -n "$val" ]] || return 1
-
-    case "$dvar" in
-        cg_fov)      awk -v v="$val" 'BEGIN { exit !(v >= 1 && v <= 180) }' ;;
-        cg_fovscale) awk -v v="$val" 'BEGIN { exit !(v >= 0.2 && v <= 2) }' ;;
-        com_maxfps)  awk -v v="$val" 'BEGIN { exit !(v >= 0 && v <= 1000) }' ;;
-        data_validation_allow_drop|r_dof_enable|r_fog) [[ "$val" == 0 || "$val" == 1 ]] ;;
-        r_lodBiasRigid|r_lodBiasSkinned)
-                     awk -v v="$val" 'BEGIN { exit !(v >= -1000 && v <= 0) }' ;;
-        r_modelLodBias) awk -v v="$val" 'BEGIN { exit !(v >= 0 && v <= 10) }' ;;
-        *)           return 1 ;;
-    esac
-}
-
-config_values_plausible() {
-    is_plausible_value cg_fov "$CG_FOV_VALUE" &&
-    is_plausible_value cg_fovscale "$CG_FOVSCALE_VALUE" &&
-    is_plausible_value com_maxfps "$COM_MAXFPS_VALUE"
-}
-
-# Locates each dvar's address by pattern-scanning memory
-# for the name string, then scanning for a pointer to check it's plausibility.
+# Prints the hex pattern of a name string and its null terminator.
 name_to_hex() {
     local name="$1" out="" i
     for ((i = 0; i < ${#name}; i++)); do
@@ -626,14 +636,11 @@ addr_to_le_hex() {
     echo "${out% }"
 }
 
-read_i32() {
-    pika read "$PID" "$(printf '0x%x' $(( $1 )))" -l 4 --json 2>/dev/null | jq -r '.interpretations.i32 // empty'
-}
-
+# Succeeds when the f32 at the address equals the expected value.
 holds_f32() {
     local val
-    val=$(pika read "$PID" "$(printf '0x%x' $(( $1 )))" -l 4 --json 2>/dev/null | jq -r '.interpretations.f32 // empty') || return 1
-    [[ -n "$val" ]] && awk -v v="$val" -v e="$2" 'BEGIN { exit !(v == e) }'
+    val=$(read_value "$1" f32) || return 1
+    in_range "$val" "$2" "$2"
 }
 
 # Sets PTR_SIZE from the PE header's Machine field and MODULE_END from its
@@ -641,9 +648,9 @@ holds_f32() {
 # BlackOpsMP.exe), so pika maps alone can understate the image's extent.
 read_pe_header() {
     local pe_offset machine image_size
-    pe_offset=$(read_i32 $(( MODULE_START + 0x3c ))) && [[ -n "$pe_offset" ]] || return 1
-    machine=$(read_i32 $(( MODULE_START + pe_offset + 4 ))) && [[ -n "$machine" ]] || return 1
-    image_size=$(read_i32 $(( MODULE_START + pe_offset + 0x50 ))) && [[ -n "$image_size" ]] || return 1
+    pe_offset=$(read_value $(( MODULE_START + 0x3c )) i32) || return 1
+    machine=$(read_value $(( MODULE_START + pe_offset + 4 )) i32) || return 1
+    image_size=$(read_value $(( MODULE_START + pe_offset + 0x50 )) i32) || return 1
 
     case $(( machine & 0xffff )) in
         $(( 0x14c )))  PTR_SIZE=4 ;;
@@ -655,8 +662,8 @@ read_pe_header() {
 }
 
 aob_addresses() {
-    local pattern="$1" extra_flags="${2:-}" hits
-    hits=$(pika aob "$PID" "$pattern" $extra_flags --json 2>/dev/null) || return 1
+    local hits
+    hits=$(pika aob "$PID" "$1" "${@:2}" --json 2>/dev/null) || return 1
     jq -r '.addresses[]' <<<"$hits" 2>/dev/null
 }
 
@@ -673,6 +680,36 @@ game_module_start() {
 
 read_hex() {
     pika read "$PID" "$1" -l "$2" --json | jq -er '.hex'
+}
+
+# Prints a value as four little-endian hex bytes.
+le32_hex() {
+    local v=$(( $1 & 0xffffffff ))
+    printf '%02x %02x %02x %02x' $(( v & 255 )) $(( v >> 8 & 255 )) $(( v >> 16 & 255 )) $(( v >> 24 & 255 ))
+}
+
+# Reads "address hex" lines and fails unless the memory at each address holds those bytes.
+check_signatures() {
+    local addr expected actual
+    while read -r addr expected; do
+        if ! actual=$(read_hex "$addr" "$(( ${#expected} / 2 ))") || [[ "$actual" != "$expected" ]]; then
+            log "Error: $1 signature mismatch or unreadable memory at $addr."
+            return 1
+        fi
+    done
+}
+
+# Restores the code patches at the given addresses in reverse order and fails if any
+# restore failed.
+restore_patches() {
+    local i failed=0
+    for (( i = $#; i >= 1; i-- )); do
+        if ! pika restore "$PID" "${!i}" >/dev/null; then
+            log "Could not restore the code at ${!i} in $GAME_EXE."
+            failed=1
+        fi
+    done
+    return "$failed"
 }
 
 build_bo3_stub() (
@@ -708,32 +745,33 @@ bo3_spaced_hex() {
     sed -E 's/(..)/\1 /g; s/ +$//' <<<"$1"
 }
 
-# Counts `pattern` hits inside the game image's executable ranges.
-bo3_count_in_code() {
-    local pattern="$1" base=0x140000000 pe_offset image_size image_end
-    pe_offset=$(read_i32 $(( base + 0x3c ))) && [[ -n "$pe_offset" ]] || return 1
-    image_size=$(read_i32 $(( base + pe_offset + 0x50 ))) && [[ -n "$image_size" ]] || return 1
-    image_end=$(( base + image_size ))
-
+# Prints each `pattern` hit that lies wholly inside the game image's executable ranges.
+bo3_code_hits() {
+    local pattern="$1" len hit addr range start end
     local -a exec_ranges=()
+    len=$(( (${#pattern} + 1) / 3 ))
     mapfile -t exec_ranges < <(pika maps "$PID" --json 2>/dev/null \
         | jq -r '.[] | select(.permissions | contains("x")) | "\(.start) \(.end)"')
 
-    local hit addr range start end inside count=0
     while read -r hit; do
         addr=$(( hit ))
-        (( addr >= base && addr < image_end )) || continue
-        inside=0
+        (( addr >= MODULE_START && addr + len <= MODULE_END )) || continue
         for range in "${exec_ranges[@]}"; do
             read -r start end <<<"$range"
-            if (( addr >= start && addr < end )); then
-                inside=1
+            if (( addr >= start && addr + len <= end )); then
+                echo "$hit"
                 break
             fi
         done
-        (( inside )) && count=$(( count + 1 ))
     done < <(aob_addresses "$pattern" --include-readonly)
-    echo "$count"
+}
+
+bo3_count_in_code() {
+    local out
+    local -a hits=()
+    out=$(bo3_code_hits "$1") || return 1
+    [[ -z "$out" ]] || mapfile -t hits <<<"$out"
+    echo "${#hits[@]}"
 }
 
 # T7 Patch replaces the same checksum comparisons and counts a complete bypass
@@ -766,15 +804,6 @@ pika_has_batch_patch() {
 # {patched, by_variant, addresses} JSON; on any site failure it rolls back
 # the sites that succeeded and returns non-zero.
 bo3_integrity_patch() {
-    local base=0x140000000 pe_offset image_size image_end
-    pe_offset=$(read_i32 $(( base + 0x3c ))) && [[ -n "$pe_offset" ]] || return 1
-    image_size=$(read_i32 $(( base + pe_offset + 0x50 ))) && [[ -n "$image_size" ]] || return 1
-    image_end=$(( base + image_size ))
-
-    local -a exec_ranges=()
-    mapfile -t exec_ranges < <(pika maps "$PID" --json 2>/dev/null \
-        | jq -r '.[] | select(.permissions | contains("x")) | "\(.start) \(.end)"')
-
     # The three checksum-comparison idioms and their always-equal replacements,
     # from BOIII's patch_checksum_comparisons_new (src/client/component/arxan.cpp).
     local -a variants=(
@@ -783,27 +812,16 @@ bo3_integrity_patch() {
         "8b04828b148b3bc2:4831c04831d2"
     )
     local -a counts=() sites=() hits=()
-    local v sig patch pattern siglen hit addr range start end in_code count
+    local v sig patch pattern out hit count
     for v in "${variants[@]}"; do
         sig=${v%%:*}
         patch=${v##*:}
-        siglen=$(( ${#sig} / 2 ))
         pattern=$(bo3_spaced_hex "$sig")
+        out=$(bo3_code_hits "$pattern") || return 1
         hits=()
-        mapfile -t hits < <(aob_addresses "$pattern" --include-readonly)
+        [[ -z "$out" ]] || mapfile -t hits <<<"$out"
         count=0
         for hit in "${hits[@]}"; do
-            addr=$(( hit ))
-            (( addr >= base && addr + siglen <= image_end )) || continue
-            in_code=0
-            for range in "${exec_ranges[@]}"; do
-                read -r start end <<<"$range"
-                if (( addr >= start && addr + siglen <= end )); then
-                    in_code=1
-                    break
-                fi
-            done
-            (( in_code )) || continue
             sites+=("$(jq -cn --arg a "$hit" --arg b "$(bo3_spaced_hex "$patch")" \
                 --arg e "$pattern" '{address:$a, bytes:$b, expected:$e}')")
             count=$(( count + 1 ))
@@ -916,20 +934,13 @@ restore_bo3_integrity() {
 }
 
 prepare_bo3() {
-    local lock_fd base
+    local base
     local -a unsupported=()
 
-    if (( TRUST_ADDRESSES )); then
-        log 'Error: --trust-addresses is unsupported in Black Ops III.'
-        return 1
-    fi
+    if (( TRUST_ADDRESSES )); then unsupported+=(--trust-addresses); fi
     if (( FPS_GIVEN )); then unsupported+=(--fps); fi
     if (( ${#unsupported[@]} )); then
         log "Black Ops III is ignoring unsupported options ${unsupported[*]}."
-    fi
-    if ! { exec {lock_fd}<"/proc/$PID" && flock -n "$lock_fd"; }; then
-        log 'Error: could not lock the Black Ops III process for patching.'
-        return 1
     fi
 
     base=$(game_module_start) || return 1
@@ -941,23 +952,20 @@ prepare_bo3() {
         log 'Error: Black Ops III PE header differs from the supported Steam build.'
         return 1
     fi
+    MODULE_START=$base
+    read_pe_header || return 1
     if bo3_t7patch_present; then
         log 'T7 Patch is loaded in the Black Ops III process.'
     fi
 }
 
 enable_bo3_console() {
-    local addr expected actual i
+    local addr expected i
     local -a addrs=(0x141344e64 0x14133d31e) patches=('eb e8' 'eb')
     local signatures='0x141344e4e 488d1597e1fd03eb5d803d8ee1fd03000f8481010000488d15c51bbf01
 0x14133d31a d80084c0751383259dc80104fe83250ed90104fe4883c428c38335'
 
-    while read -r addr expected; do
-        if ! actual=$(read_hex "$addr" "$(( ${#expected} / 2 ))") || [[ "$actual" != "$expected" ]]; then
-            log "Error: Black Ops III console signature mismatch at $addr."
-            return 1
-        fi
-    done <<< "$signatures"
+    check_signatures "Black Ops III console" <<< "$signatures" || return 1
 
     neutralize_bo3_integrity || return 1
 
@@ -978,29 +986,15 @@ enable_bo3_console() {
     log 'Enabled the Black Ops III console. Press the console key (backtick/tilde on US keyboards).'
 }
 
-restore_bo3_console() {
-    local i
-    for ((i = ${#CONSOLE_PATCHES[@]} - 1; i >= 0; i--)); do
-        if ! pika restore "$PID" "${CONSOLE_PATCHES[i]}" >/dev/null; then
-            log "Could not restore Black Ops III console code at ${CONSOLE_PATCHES[i]}."
-        fi
-    done
-}
-
 enable_bo3_fov() {
     local site=0x1404dadd0 cave=0x142efd600 hip_ptr hip_addr hip scale target
-    local stub expected addr actual attempt jump='e9 2b 28 a2 02 90 90 90'
+    local stub expected actual attempt jump='e9 2b 28 a2 02 90 90 90'
     local signatures='0x1404dada7 e884b4fffff30f104528f30f1183681d1300f30f104d20f30f118b6c1d1300f30f104520f30f104d18f30f1183701d1300f30f118b741d1300'
 
-    while read -r addr expected; do
-        if ! actual=$(read_hex "$addr" "$(( ${#expected} / 2 ))") || [[ "$actual" != "$expected" ]]; then
-            log "Error: Black Ops III FOV signature mismatch at $addr."
-            return 1
-        fi
-    done <<< "$signatures"
+    check_signatures "Black Ops III FOV" <<< "$signatures" || return 1
 
     for (( attempt = 0; attempt < 30; attempt++ )); do
-        hip_ptr=$(pika read "$PID" 0x1449b2a78 -l 8 --json | jq -er '.interpretations.u64') || return 1
+        hip_ptr=$(read_value 0x1449b2a78 u64) || return 1
         if (( hip_ptr != 0 )); then
             break
         fi
@@ -1015,18 +1009,14 @@ enable_bo3_fov() {
         return 1
     fi
     printf -v hip_addr '0x%x' "$(( hip_ptr + 0x28 ))"
-    hip=$(pika read "$PID" "$hip_addr" -l 4 --json | jq -er '.interpretations.f32') || return 1
+    hip=$(read_value "$hip_addr" f32) || return 1
     if (( FOV_GIVEN )); then
         if [[ ! "$CG_FOV" =~ ^[0-9]+([.][0-9]*)?$ ]] ||
-            ! awk -v v="$CG_FOV" 'BEGIN { exit !(v >= 60 && v <= 120) }'; then
+            ! in_range "$CG_FOV" 60 120; then
             log 'Error: Black Ops III requires --fov from 60 to 120.'
             return 1
         fi
-        if ! freeze_value "$hip_addr" f32 "$CG_FOV"; then
-            log 'Error: could not set the Black Ops III FOV slider.'
-            return 1
-        fi
-        log "Set Black Ops III FOV slider = $CG_FOV at $hip_addr."
+        freeze_value "$hip_addr" f32 "$CG_FOV" 'the Black Ops III FOV slider' || return 1
         hip="$CG_FOV"
     fi
     scale="${CG_FOVSCALE:-1}"
@@ -1080,21 +1070,18 @@ enable_bo3_fov() {
 # Keeps the rendered FOV at the target while the in-game slider moves: the
 # projection scale is tan(target/2)/tan(slider/2), so it must be recomputed
 # whenever the slider changes. The scale is the last float of the stub.
-track_bo3_fov() {
-    local hip scale hex
-    while is_game_running; do
-        if hip=$(pika read "$PID" "$BO3_FOV_HIP_ADDR" -l 4 --json | jq -er '.interpretations.f32') &&
-            awk -v h="$hip" -v last="$BO3_FOV_LAST_HIP" 'BEGIN { exit !(h >= 60 && h <= 120 && h != last) }'; then
-            scale=$(LC_ALL=C awk -v hip="$hip" -v target="$BO3_FOV_TARGET" 'BEGIN {
-                r = atan2(0, -1) / 360
-                printf "%.9f", (sin(target * r) / cos(target * r)) / (sin(hip * r) / cos(hip * r))
-            }')
-            hex=$(bo3_f32_hex "$scale")
-            pika patch "$PID" "$BO3_FOV_SCALE_ADDR" "$hex" >/dev/null 2>&1 || true
-            BO3_FOV_LAST_HIP="$hip"
-        fi
-        sleep 0.25
-    done
+track_bo3_fov_step() {
+    local hip scale
+    hip=$(read_value "$BO3_FOV_HIP_ADDR" f32) || return 0
+    awk -v h="$hip" -v last="$BO3_FOV_LAST_HIP" 'BEGIN { exit !(h >= 60 && h <= 120 && h != last) }' || return 0
+    scale=$(LC_ALL=C awk -v hip="$hip" -v target="$BO3_FOV_TARGET" 'BEGIN {
+        r = atan2(0, -1) / 360
+        printf "%.9f", (sin(target * r) / cos(target * r)) / (sin(hip * r) / cos(hip * r))
+    }')
+    if pika patch "$PID" "$BO3_FOV_SCALE_ADDR" "$(bo3_f32_hex "$scale")" >/dev/null 2>&1; then
+        BO3_FOV_SCALE_PATCHED=1
+    fi
+    BO3_FOV_LAST_HIP="$hip"
 }
 
 restore_bo3_fov() {
@@ -1104,6 +1091,10 @@ restore_bo3_fov() {
             return 1
         fi
         sleep 0.25
+    fi
+    # Drops pika's record of the scale patch; the stub restore rewrites those bytes anyway
+    if (( BO3_FOV_SCALE_PATCHED )); then
+        pika restore "$PID" "$BO3_FOV_SCALE_ADDR" >/dev/null 2>&1 || true
     fi
     if ! pika restore "$PID" "$BO3_STUB" >/dev/null; then
         log "Could not restore the Black Ops III FOV padding at $BO3_STUB."
@@ -1142,56 +1133,42 @@ restore_bo3_ads_dof() {
     fi
 }
 
-# A BO3 dvar_t starts with its name hash (FNV-1a, offset 0x4B9ACE2F, prime
-# 0x01000193, over the lowercased name plus its null terminator) and 4 zero
-# pad bytes. _debugName at +0x08 is null in the menu but populated in a match,
-# so the pattern stops at the pad; the type at +0x1c confirms the match. The
-# lock flags are at +0x18 and the current value at +0x28. $1 is the hash bytes,
-# $2 the type (1 bool, 2 float, 6 int, 7 enum), $3 the value, $4 the dvar name.
+# Finds a dvar_t by its FNV-1a name hash (offset 0x4B9ACE2F, over the lowercased name and
+# its terminator) and 4 zero pad bytes, then clears CHEAT and ROM and freezes the value.
+# The pattern stops at the pad because _debugName (+0x08) is set only in a match.
 bo3_unlock_dvar() {
     local hash_bytes="$1" want_type="$2" value="$3" label="$4"
-    local dtype=i32
-    (( want_type == 2 )) && dtype=f32
-    local pattern="$hash_bytes 00 00 00 00"
+    local dtype=i32 addr ty flags flags_addr
     local -a candidates=() matches=()
-    local addr ty flags orig flags_addr value_addr
-    mapfile -t candidates < <(aob_addresses "$pattern")
+    if (( want_type == 2 )); then dtype=f32; fi
+    mapfile -t candidates < <(aob_addresses "$hash_bytes 00 00 00 00")
     for addr in "${candidates[@]}"; do
-        ty=$(pika read "$PID" "$(printf '0x%x' $(( addr + 0x1c )))" -l 4 --json | jq -er '.interpretations.u32') || continue
-        [[ "$ty" == "$want_type" ]] && matches+=("$addr")
+        ty=$(read_value $(( addr + 0x1c )) u32) || continue
+        if [[ "$ty" == "$want_type" ]]; then matches+=("$addr"); fi
     done
     if (( ${#matches[@]} != 1 )); then
         log "Error: expected one $label dvar, found ${#matches[@]}."
         return 1
     fi
     addr=${matches[0]}
-    flags_addr=$(printf '0x%x' $(( addr + 0x18 )))
-    value_addr=$(printf '0x%x' $(( addr + 0x28 )))
-    flags=$(pika read "$PID" "$flags_addr" -l 4 --json | jq -er '.interpretations.u32') || return 1
-    orig=$(pika read "$PID" "$value_addr" -l 4 --json | jq -er ".interpretations.$dtype") || return 1
+    printf -v flags_addr '0x%x' $(( addr + 0x18 ))
+    flags=$(read_value "$flags_addr" u32) || return 1
     BO3_DVAR_FLAGS_ADDRS+=("$flags_addr")
     BO3_DVAR_FLAGS_ORIG+=("$flags")
-    BO3_DVAR_VALUE_ADDRS+=("$value_addr")
-    BO3_DVAR_VALUE_ORIG+=("$orig")
-    BO3_DVAR_DTYPES+=("$dtype")
     # Clear CHEAT (0x100) and ROM (0x20) so the game cannot write-protect the value.
     if ! pika write --dtype u32 "$PID" "$flags_addr" "$(( flags & ~0x120 ))" >/dev/null; then
         log "Error: could not unlock $label."
         return 1
     fi
-    if ! pika freeze --dtype "$dtype" --interval 250 "$PID" "$value_addr" -- "$value"; then
-        log "Error: could not set $label."
-        return 1
-    fi
-    FROZEN_ADDRS+=("$value_addr")
-    log "Set $label = $value at $value_addr."
+    freeze_value "$(printf '0x%x' $(( addr + 0x28 )))" "$dtype" "$value" "$label"
 }
 
-restore_bo3_dvars() {
+# Writes back the flags that bo3_unlock_dvar cleared.
+restore_bo3_flags() {
     local i
-    for (( i = 0; i < ${#BO3_DVAR_VALUE_ADDRS[@]}; i++ )); do
-        pika write --dtype "${BO3_DVAR_DTYPES[i]}" "$PID" "${BO3_DVAR_VALUE_ADDRS[i]}" "${BO3_DVAR_VALUE_ORIG[i]}" >/dev/null 2>&1 || true
-        pika write --dtype u32 "$PID" "${BO3_DVAR_FLAGS_ADDRS[i]}" "${BO3_DVAR_FLAGS_ORIG[i]}" >/dev/null 2>&1 || true
+    for i in "${!BO3_DVAR_FLAGS_ADDRS[@]}"; do
+        pika write --dtype u32 "$PID" "${BO3_DVAR_FLAGS_ADDRS[i]}" -- "${BO3_DVAR_FLAGS_ORIG[i]}" >/dev/null 2>&1 ||
+            log "Could not restore the original flags at ${BO3_DVAR_FLAGS_ADDRS[i]}."
     done
 }
 
@@ -1209,13 +1186,8 @@ enable_console() {
 }
 
 enable_bo1_console() {
-    local base addr expected actual toggle padding signatures i lock_fd
+    local base addr toggle padding signatures i
     local -a addrs patches
-    # Keep the process directory locked until cleanup completes
-    if ! { exec {lock_fd}<"/proc/$PID" && flock -n "$lock_fd"; }; then
-        log "Error: could not lock the Black Ops process for console patching."
-        return 1
-    fi
 
     base=$(game_module_start) || return 1
     if [[ -z "$base" ]] || (( base != 0x400000 )); then
@@ -1252,12 +1224,7 @@ enable_bo1_console() {
 0x5121ee e8fd95efff84c07437"
     fi
 
-    while read -r addr expected; do
-        if ! actual=$(read_hex "$addr" "$(( ${#expected} / 2 ))") || [[ "$actual" != "$expected" ]]; then
-            log "Error: console signature mismatch or unreadable memory at $addr in $GAME_EXE."
-            return 1
-        fi
-    done <<< "$signatures"
+    check_signatures "$GAME_EXE console" <<< "$signatures" || return 1
 
     for i in "${!addrs[@]}"; do
         addr="${addrs[i]}"
@@ -1271,42 +1238,24 @@ enable_bo1_console() {
 }
 
 restore_bo1_console() {
-    local i focus
-    local failed=0
-    for ((i = ${#CONSOLE_PATCHES[@]} - 1; i > 0; i--)); do
-        if ! pika restore "$PID" "${CONSOLE_PATCHES[i]}" >/dev/null; then
-            log "Could not restore Black Ops console code at ${CONSOLE_PATCHES[i]}."
-            failed=1
-        fi
-    done
-    (( failed == 0 )) || return 0
+    local focus
+    # Every call into the toggle stub at index 0 must be gone before the stub is restored
+    restore_patches "${CONSOLE_PATCHES[@]:1}" || return 0
 
     if (( ${#CONSOLE_PATCHES[@]} > 1 )); then
-        if ! focus=$(read_i32 0x2910160) || [[ ! "$focus" =~ ^-?[0-9]+$ ]]; then
+        if ! focus=$(read_value 0x2910160 i32) || [[ ! "$focus" =~ ^-?[0-9]+$ ]]; then
             log "Could not read Black Ops console focus."
         elif (( focus & 1 )) && ! pika write --dtype i32 "$PID" 0x2910160 -- "$(( focus & ~1 ))"; then
             log "Could not clear Black Ops console focus."
         fi
     fi
-    if ! pika restore "$PID" "${CONSOLE_PATCHES[0]}" >/dev/null; then
-        log "Could not restore Black Ops console code at ${CONSOLE_PATCHES[0]}."
-    fi
+    restore_patches "${CONSOLE_PATCHES[0]}"
 }
 
 enable_waw_mp_console() {
-    local lock_fd addr=0x493d6f check expected actual
-    # Keep the process directory locked until cleanup completes
-    if ! { exec {lock_fd}<"/proc/$PID" && flock -n "$lock_fd"; }; then
-        log "Error: could not lock the World at War process for console patching."
-        return 1
-    fi
+    local addr=0x493d6f
 
-    while read -r check expected; do
-        if ! actual=$(read_hex "$check" "$(( ${#expected} / 2 ))") || [[ "$actual" != "$expected" ]]; then
-            log "Error: console signature mismatch or unreadable memory at $check in $GAME_EXE."
-            return 1
-        fi
-    done <<'SIGNATURES'
+    check_signatures "$GAME_EXE console" <<'SIGNATURES' || return 1
 0x400108 504500004c010600421fea4a
 0x493d5f 3c5c0f84940000003c2f0f848c000000e8ec18000084c07439
 SIGNATURES
@@ -1320,25 +1269,9 @@ SIGNATURES
     log 'Enabled slashless World at War console input.'
 }
 
-restore_waw_mp_console() {
-    pika restore "$PID" "${CONSOLE_PATCHES[0]}" >/dev/null ||
-        log "Could not restore World at War console code at ${CONSOLE_PATCHES[0]}."
-}
-
-# Prints a value as four little-endian hex bytes.
-le32_hex() {
-    local v=$(( $1 & 0xffffffff ))
-    printf '%02x %02x %02x %02x' $(( v & 255 )) $(( v >> 8 & 255 )) $(( v >> 16 & 255 )) $(( v >> 24 & 255 ))
-}
-
 enable_mw3_mp_console() {
-    local lock_fd addr expected actual new char stub stub_len
+    local addr expected new char stub stub_len
     local stub_addr=0x140446320 drop_addr=0x1400b47ee resume_addr=0x1400b4761
-    # Keep the process directory locked until cleanup completes
-    if ! { exec {lock_fd}<"/proc/$PID" && flock -n "$lock_fd"; }; then
-        log "Error: could not lock the Modern Warfare 3 process for console patching."
-        return 1
-    fi
 
     # Temporary fix: the filter drops a fixed list of characters that the console key types
     # on non-US layouts (grave, tilde, section, half, not, degree, superscripts, ordinals)
@@ -1350,22 +1283,14 @@ enable_mw3_mp_console() {
     stub+="e9 $(le32_hex "$(( resume_addr - (stub_addr + (${#stub} + 1) / 3 + 5) ))")"
     stub_len=$(( (${#stub} + 1) / 3 ))
 
-    while read -r addr expected; do
-        if ! actual=$(read_hex "$addr" "$(( ${#expected} / 2 ))") || [[ "$actual" != "$expected" ]]; then
-            log "Error: console signature mismatch or unreadable memory at $addr in $GAME_EXE."
-            return 1
-        fi
-    done <<'SIGNATURES'
+    check_signatures "$GAME_EXE console" <<'SIGNATURES' || return 1
 0x140000138 50450000648607005e3a746a
 0x1400b4758 83fa7e0f848d000000
 0x1400b4d2b 488b054e791603807810000f841afdffff488b0545ca5201807810000f8409fdffff
 0x1400b5164 0f84fb0000008bcee87fca1b00
 SIGNATURES
     printf -v expected '%0*d' $(( stub_len * 2 )) 0
-    if ! actual=$(read_hex "$stub_addr" "$stub_len") || [[ "$actual" != "$expected" ]]; then
-        log "Error: console signature mismatch or unreadable memory at $stub_addr in $GAME_EXE."
-        return 1
-    fi
+    check_signatures "$GAME_EXE console" <<<"$stub_addr $expected" || return 1
 
     # The key handler drops the toggle unless the server allows client consoles and
     # cl_enableRCon is set. Enter wraps the line in a whitelisted rcon command, so the
@@ -1373,7 +1298,8 @@ SIGNATURES
     while read -r addr new; do
         if ! pika patch "$PID" "$addr" "$new" >/dev/null; then
             log "Error: could not enable the Modern Warfare 3 console at $addr."
-            restore_mw3_mp_console
+            restore_patches "${CONSOLE_PATCHES[@]}" || true
+            CONSOLE_PATCHES=()
             return 1
         fi
         CONSOLE_PATCHES+=("$addr")
@@ -1387,22 +1313,21 @@ PATCHES
     log 'Enabled the Modern Warfare 3 console. Press the console key (tilde on US keyboards).'
 }
 
-restore_mw3_mp_console() {
-    local i
-    for ((i = ${#CONSOLE_PATCHES[@]} - 1; i >= 0; i--)); do
-        pika restore "$PID" "${CONSOLE_PATCHES[i]}" >/dev/null ||
-            log "Could not restore Modern Warfare 3 console code at ${CONSOLE_PATCHES[i]}."
-    done
-}
-
-# Unwinds whichever title enable_console patched; only those four can own a patch.
+# Unwinds the console patches of whichever title enable_console patched.
 restore_console() {
     case "$GAME_EXE" in
-        BlackOps3.exe)               restore_bo3_console ;;
         BlackOps.exe|BlackOpsMP.exe) restore_bo1_console ;;
-        CoDWaWmp.exe)                restore_waw_mp_console ;;
-        iw5mp.exe)                   restore_mw3_mp_console ;;
+        *)                           restore_patches "${CONSOLE_PATCHES[@]}" ;;
     esac
+}
+
+# Succeeds when the value at the address lies in the dvar's range from DVAR_SPEC. A stale
+# or edited address can still read successfully, and freezing a wrong one can crash the game.
+is_plausible_value() {
+    local dtype reset lo hi val
+    read -r dtype reset lo hi <<<"${DVAR_SPEC[$1]}"
+    val=$(read_value "$2" "$dtype") || return 1
+    in_range "$val" "$lo" "$hi"
 }
 
 # Name string constants live in read-only memory (.rdata/.rodata),
@@ -1436,7 +1361,7 @@ pool_field_candidates() {
     debug "'$name' name string: ${#name_hits[@]} match(es) (${name_hits[*]:-none})"
 
     if [[ "${#name_hits[@]}" -eq 0 ]]; then
-        log "Discovery: no '$name' name string found."
+        debug "Discovery: no '$name' name string found."
         return 1
     fi
 
@@ -1447,7 +1372,7 @@ pool_field_candidates() {
     done
 
     if [[ "${#all_hits[@]}" -eq 0 ]]; then
-        log "Discovery: no field pointer found for '$name'."
+        debug "Discovery: no field pointer found for '$name'."
         return 1
     fi
 
@@ -1460,41 +1385,41 @@ pool_field_candidates() {
 # pointer by coincidence, which is what leaves several candidates behind.
 dvar_header_plausible() {
     local field=$1 name_ptr name2 type
-    name_ptr=$(read_i32 "$field") || return 1
-    name2=$(read_i32 $(( field + 4 ))) || return 1
-    type=$(read_i32 $(( field + 0x10 ))) || return 1
-    [[ -n "$name_ptr" && -n "$name2" && -n "$type" ]] || return 1
+    name_ptr=$(read_value "$field" i32) || return 1
+    name2=$(read_value $(( field + 4 )) i32) || return 1
+    type=$(read_value $(( field + 0x10 )) i32) || return 1
     (( name2 > 0x10000 && type >= 0 && type <= 15 )) || return 1
     (( name2 > name_ptr - 0x1000 && name2 < name_ptr + 0x1000 ))
 }
 
-# Picks whichever pooled candidate for $1 matches at the already-known $3
-# value_offset. With $4, a match holds $4 as its reset value (0x20 past the
-# current value). Otherwise a match has a plausible current value for $2.
+# Picks the one pooled field candidate for the dvar whose reset slot (0x20 past the
+# current value) holds its reset value from DVAR_SPEC. A dvar without a reset value
+# matches on a plausible current value instead.
 resolve_dvar_field() {
-    local name="$1" plausibility_key="$2" value_offset="$3" reset_default="${4:-}"
+    local name="$1" dtype reset lo hi field out
     local -a candidates matches=() structured=()
-    local field
+    read -r dtype reset lo hi <<<"${DVAR_SPEC[$name]}"
 
-    mapfile -t candidates < <(pool_field_candidates "$name") || return 1
+    out=$(pool_field_candidates "$name") || return 1
+    mapfile -t candidates <<<"$out"
 
     for field in "${candidates[@]}"; do
-        if [[ -n "$reset_default" ]]; then
-            holds_f32 $(( field + value_offset + 0x20 )) "$reset_default" && matches+=("$field")
-        else
-            is_plausible_value "$plausibility_key" "$(printf '0x%x' $(( field + value_offset )))" && matches+=("$field")
+        if [[ "$reset" != - ]]; then
+            if holds_f32 $(( field + VALUE_OFFSET + 0x20 )) "$reset"; then matches+=("$field"); fi
+        elif is_plausible_value "$name" $(( field + VALUE_OFFSET )); then
+            matches+=("$field")
         fi
     done
 
     if [[ "${#matches[@]}" -gt 1 ]]; then
         for field in "${matches[@]}"; do
-            dvar_header_plausible "$field" && structured+=("$field")
+            if dvar_header_plausible "$field"; then structured+=("$field"); fi
         done
         matches=("${structured[@]}")
     fi
 
     if [[ "${#matches[@]}" -ne 1 ]]; then
-        log "Discovery: '$name' has ${#candidates[@]} field candidate(s), ${#matches[@]} matching - expected exactly 1."
+        debug "Discovery: '$name' has ${#candidates[@]} field candidate(s), ${#matches[@]} matching; expected exactly 1."
         return 1
     fi
 
@@ -1503,13 +1428,14 @@ resolve_dvar_field() {
 
 # Prints "<field_addr> <value_offset>" for whichever candidate matches.
 # Scans high to low so the reset value (0x20 past the current value) wins
-# over an earlier slot that also holds 65.0.
+# over an earlier slot that also holds cg_fov's reset value.
 calibrate_value_offset() {
-    local field off
+    local field off reset
+    read -r _ reset _ <<<"${DVAR_SPEC[cg_fov]}"
 
     for field in "$@"; do
         for (( off = 0x34 + PTR_SIZE; off >= 0x28; off -= 4 )); do
-            if holds_f32 $(( field + off )) 65; then
+            if holds_f32 $(( field + off )) "$reset"; then
                 debug "calibration: field $(printf '0x%x + 0x%x' "$field" "$off") = 65.0, value_offset=$(( off - 0x20 ))"
                 echo "$field $(( off - 0x20 ))"
                 return 0
@@ -1525,12 +1451,12 @@ discover_fov_layout() {
 
     MODULE_START=$(game_module_start)
     [[ -n "$MODULE_START" ]] || {
-        log "Discovery: couldn't find $GAME_EXE's own module in memory."
+        debug "Discovery: couldn't find $GAME_EXE's own module in memory."
         return 1
     }
 
     read_pe_header || {
-        log "Discovery: couldn't read $GAME_EXE's PE header."
+        debug "Discovery: couldn't read $GAME_EXE's PE header."
         return 1
     }
     debug "$GAME_EXE image range: $(printf '0x%x-0x%x' "$MODULE_START" "$MODULE_END"), pointer size: $PTR_SIZE bytes"
@@ -1539,113 +1465,215 @@ discover_fov_layout() {
     [[ "${#fov_candidates[@]}" -gt 0 ]] || return 1
 
     read -r FOV_FIELD VALUE_OFFSET < <(calibrate_value_offset "${fov_candidates[@]}") || {
-        log "Discovery: couldn't calibrate cg_fov's value offset (no candidate held 65.0 in the expected window)."
+        debug "Discovery: couldn't calibrate cg_fov's value offset (no candidate held 65.0 in the expected window)."
         return 1
     }
 }
 
-discover_dvar_addresses() {
-    local fovscale_field maxfps_field
+# Prints the address of the dvar's current value in the layout calibrated from cg_fov.
+search_dvar() {
+    local field addr
+    if [[ "$1" == cg_fov ]]; then
+        field=$FOV_FIELD
+    else
+        field=$(resolve_dvar_field "$1") || return 1
+    fi
+    printf -v addr '0x%x' $(( field + VALUE_OFFSET ))
+    is_plausible_value "$1" "$addr" || return 1
+    echo "$addr"
+}
 
-    discover_fov_layout || return 1
-    CG_FOV_VALUE=$(printf '0x%x' $(( FOV_FIELD + VALUE_OFFSET )))
-
-    fovscale_field=$(resolve_dvar_field "cg_fovScale" "cg_fovscale" "$VALUE_OFFSET" 1) || return 1
-    maxfps_field=$(resolve_dvar_field "com_maxfps" "com_maxfps" "$VALUE_OFFSET") || return 1
-
-    CG_FOVSCALE_VALUE=$(printf '0x%x' $(( fovscale_field + VALUE_OFFSET )))
-    COM_MAXFPS_VALUE=$(printf '0x%x' $(( maxfps_field + VALUE_OFFSET )))
+# Succeeds when another dvar already uses the address.
+addr_taken() {
+    local addr
+    for addr in "${DVAR_ADDR[@]}"; do
+        if (( addr == $1 )); then return 0; fi
+    done
+    return 1
 }
 
 prepare_aw_drop() {
-    local name=data_validation_allow_drop field addr drop
-
+    local addr
     [[ -n "$VALUE_OFFSET" ]] || discover_fov_layout || return 1
-    field=$(resolve_dvar_field "$name" "$name" "$VALUE_OFFSET") || return 1
-    addr=$(printf '0x%x' $(( field + VALUE_OFFSET )))
-    [[ "$addr" != "$CG_FOV_VALUE" && "$addr" != "$CG_FOVSCALE_VALUE" && "$addr" != "$COM_MAXFPS_VALUE" ]] || return 1
-
-    drop=$(read_i32 "$addr") || return 1
-    [[ "$drop" == 0 || "$drop" == 1 ]] || return 1
-
-    pika write --dtype i32 "$PID" "$addr" 0
+    addr=$(search_dvar data_validation_allow_drop) || return 1
+    pika write --dtype i32 "$PID" "$addr" 0 >/dev/null
 }
 
-# Freezes the optional visual dvars, retrying while the game may still be
-# registering them. A dvar that stays missing is skipped so the rest apply.
-freeze_visual_dvars() {
-    local -a pending=()
-    [[ -n "$DOF_VALUE" ]] && pending+=("r_dof_enable:$DOF_VALUE:i32")
-    [[ -n "$FOG_VALUE" ]] && pending+=("r_fog:$FOG_VALUE:i32")
+# Queues a dvar for lookup with the value it is frozen at. An empty value marks a dvar
+# that --fov-auto tracking reads or rewrites instead.
+want_dvar() {
+    if (( TRUST_ADDRESSES )) && [[ -v CACHE_KEY[$1] && ! -v CACHED_ADDR[$1] ]]; then
+        log "Skipping $1 because --trust-addresses found no saved address for it in $ADDRESS_FILE."
+        return 0
+    fi
+    PENDING+=("$1")
+    DVAR_VALUE[$1]=$2
+}
+
+# Queues the dvars that the settings need.
+plan_dvars() {
+    if [[ -n "$FOV_AUTO" ]]; then
+        if (( ! FOV_GIVEN )); then
+            TRACK_FOV=1
+            log "Auto FOV $FOV_AUTO (16:9) for $GAME_EXE tracks the live cg_fov."
+        elif CG_FOVSCALE=$(auto_fov_scale "$FOV_AUTO" "$CG_FOV"); then
+            log "Auto FOV $FOV_AUTO (16:9) for $GAME_EXE uses cg_fov=$CG_FOV."
+        else
+            log "Skipping --fov-auto $FOV_AUTO: with --fov $CG_FOV it needs a cg_fovScale outside 0.2 to 2."
+        fi
+    fi
+
+    if (( FOV_GIVEN )); then
+        want_dvar cg_fov "$CG_FOV"
+    elif (( TRACK_FOV )); then
+        want_dvar cg_fov ""
+    fi
+    if [[ -n "$CG_FOVSCALE" ]]; then
+        want_dvar cg_fovScale "$CG_FOVSCALE"
+    elif (( TRACK_FOV )); then
+        want_dvar cg_fovScale ""
+    fi
+    if (( FPS_GIVEN )); then want_dvar com_maxfps "$COM_MAXFPS"; fi
+    if [[ -n "$DOF_VALUE" ]]; then want_dvar r_dof_enable "$DOF_VALUE"; fi
+    if [[ -n "$FOG_VALUE" ]]; then want_dvar r_fog "$FOG_VALUE"; fi
     if [[ -n "$LOD_BIAS" ]]; then
         case "$GAME_EXE" in
             iw6sp64_ship.exe|iw6mp64_ship.exe)
                 log "Skipping --lodbias because $GAME_EXE does not support it." ;;
-            *) pending+=("r_lodBiasRigid:$LOD_BIAS:f32" "r_lodBiasSkinned:$LOD_BIAS:f32") ;;
+            *)
+                want_dvar r_lodBiasRigid "$LOD_BIAS"
+                want_dvar r_lodBiasSkinned "$LOD_BIAS" ;;
         esac
     fi
-    [[ -n "$LOD_BIAS_MODEL" ]] && pending+=("r_modelLodBias:$LOD_BIAS_MODEL:f32")
-    (( ${#pending[@]} )) || return 0
-
-    local round entry name value dtype field addr
-    for (( round = 0; round < 3 && ${#pending[@]}; round++ )); do
-        (( round == 0 )) || sleep 3
-        local -a still=()
-        for entry in "${pending[@]}"; do
-            name="${entry%%:*}"
-            value="${entry#*:}"
-            value="${value%%:*}"
-            dtype="${entry##*:}"
-            # The float dvars default to 0 in the reset slot; the bool dvars
-            # default to 1, so they match on a plausible live value instead
-            local -a reset_arg=()
-            [[ "$dtype" == f32 ]] && reset_arg=(0)
-            if field=$(resolve_dvar_field "$name" "$name" "$VALUE_OFFSET" "${reset_arg[@]}"); then
-                addr=$(printf '0x%x' $(( field + VALUE_OFFSET )))
-                if is_plausible_value "$name" "$addr" &&
-                    [[ "$addr" != "$CG_FOV_VALUE" && "$addr" != "$CG_FOVSCALE_VALUE" && "$addr" != "$COM_MAXFPS_VALUE" ]] &&
-                    freeze_value "$addr" "$dtype" "$value"; then
-                    log "Set $name = $value at $addr"
-                    continue
-                fi
-            fi
-            still+=("$entry")
-        done
-        pending=("${still[@]}")
-    done
-    for entry in "${pending[@]}"; do
-        log "Skipping ${entry%%:*} because discovery did not find a unique plausible match."
-    done
+    if [[ -n "$LOD_BIAS_MODEL" ]]; then
+        log "Skipping --lodbias-model because only Black Ops III supports it."
+    fi
 }
 
-# Holds the rendered FOV at FOV_AUTO by recomputing cg_fovScale from the live
-# cg_fov, so slider and console edits change the base without losing the target.
-# Neither dvar is frozen in this mode.
-track_fov() {
-    local base live scale differs
-    remember_original "$CG_FOVSCALE_VALUE" f32 "$(original_value "$CG_FOVSCALE_VALUE" f32 || true)"
+# Records the dvar's address and freezes the dvar at its queued value. Without a value,
+# --fov-auto tracking owns the dvar, so only cg_fovScale's original value is queued.
+apply_dvar() {
+    local name="$1" addr="$2" dtype
+    DVAR_ADDR[$name]=$addr
+    read -r dtype _ <<<"${DVAR_SPEC[$name]}"
+    if [[ -n "${DVAR_VALUE[$name]}" ]]; then
+        freeze_value "$addr" "$dtype" "${DVAR_VALUE[$name]}" "$name" || true
+    elif [[ "$name" == cg_fovScale ]]; then
+        remember_original "$addr" f32 "$(read_value "$addr" f32 || true)"
+    fi
+    if (( TRACK_FOV )) && [[ "$name" == cg_fov || "$name" == cg_fovScale ]] &&
+        [[ -v DVAR_ADDR[cg_fov] && -v DVAR_ADDR[cg_fovScale] ]]; then
+        log "Tracking cg_fov at ${DVAR_ADDR[cg_fov]} to hold the rendered FOV at $FOV_AUTO (16:9)."
+    fi
+}
+
+# Locates each pending dvar once, preferring a saved address that still holds a
+# plausible value, and applies it. A dvar that is not found stays pending.
+lookup_round() {
+    local name addr
+    local -a search=() still=()
+
+    # Advanced Warfare multiplayer drops the player a few seconds after a protected dvar
+    # changes unless this is cleared before the first write. It is left cleared on exit
+    # because restoring it freezes the game.
+    if [[ "$GAME_EXE" == s1_mp64_ship.exe ]] && (( ! AW_DROP_CLEARED )); then
+        prepare_aw_drop || return 0
+        AW_DROP_CLEARED=1
+    fi
+
+    for name in "${PENDING[@]}"; do
+        if [[ -v CACHED_ADDR[$name] ]] &&
+            { (( TRUST_ADDRESSES )) || is_plausible_value "$name" "${CACHED_ADDR[$name]}"; }; then
+            log "Using the saved $name address from $ADDRESS_FILE."
+            apply_dvar "$name" "${CACHED_ADDR[$name]}"
+        else
+            search+=("$name")
+        fi
+    done
+
+    if (( ${#search[@]} )) && { [[ -n "$VALUE_OFFSET" ]] || discover_fov_layout; }; then
+        for name in "${search[@]}"; do
+            if addr=$(search_dvar "$name") && ! addr_taken "$addr"; then
+                apply_dvar "$name" "$addr"
+                if [[ -v CACHE_KEY[$name] ]]; then save_address "$name" "$addr"; fi
+            else
+                still+=("$name")
+            fi
+        done
+    else
+        still=("${search[@]}")
+    fi
+    PENDING=("${still[@]}")
+}
+
+# Skips the dvars still pending after LOOKUP_TIMEOUT, and exits when nothing was applied.
+give_up_lookups() {
+    local name
+    if [[ "$GAME_EXE" == s1_mp64_ship.exe ]] && (( ! AW_DROP_CLEARED )); then
+        log "Error: could not clear data_validation_allow_drop, so no dvar was changed."
+        exit 1
+    fi
+    for name in "${PENDING[@]}"; do
+        log "Skipping $name because discovery found no unique plausible match within ${LOOKUP_TIMEOUT}s (see --debug)."
+    done
+    PENDING=()
+    if (( ! ${#DVAR_ADDR[@]} && ! ${#CONSOLE_PATCHES[@]} )); then
+        log "Error: no setting could be applied."
+        exit 1
+    fi
+}
+
+# Rewrites cg_fovScale when the live cg_fov no longer renders FOV_AUTO, so slider and
+# console edits change the base without losing the target. Neither dvar is frozen.
+track_fov_step() {
+    local base scale live
+    base=$(read_value "${DVAR_ADDR[cg_fov]}" f32) &&
+        in_range "$base" 1 180 &&
+        scale=$(auto_fov_scale "$FOV_AUTO" "$base") &&
+        live=$(read_value "${DVAR_ADDR[cg_fovScale]}" f32) || return 0
+    # f32 values read back widened to f64, so compare with a tolerance
+    if awk -v a="$live" -v b="$scale" 'BEGIN { d = a - b; if (d < 0) d = -d; exit !(d > 0.001) }'; then
+        pika write --dtype f32 "$PID" "${DVAR_ADDR[cg_fovScale]}" "$scale" >/dev/null 2>&1 || true
+    fi
+}
+
+# Succeeds while a dvar is pending or the Advanced Warfare drop guard has not run.
+lookups_left() {
+    (( ${#PENDING[@]} )) || { [[ "$GAME_EXE" == s1_mp64_ship.exe ]] && (( ! AW_DROP_CLEARED )); }
+}
+
+# Retries the pending lookups every LOOKUP_INTERVAL seconds until LOOKUP_TIMEOUT, keeps
+# the FOV tracked and returns when the game exits.
+run_until_exit() {
+    local deadline=$(( SECONDS + LOOKUP_TIMEOUT )) next=0 waiting=0
     while is_game_running; do
-        if base=$(pika read "$PID" "$CG_FOV_VALUE" -l 4 --json 2>/dev/null | jq -er '.interpretations.f32') &&
-            awk -v b="$base" 'BEGIN { exit !(b >= 1 && b <= 180) }' &&
-            scale=$(auto_fov_scale "$FOV_AUTO" "$base") &&
-            live=$(pika read "$PID" "$CG_FOVSCALE_VALUE" -l 4 --json 2>/dev/null | jq -er '.interpretations.f32'); then
-            # f32 values read back widened to f64, so compare with a tolerance
-            differs=$(awk -v a="$live" -v b="$scale" 'BEGIN { d = a - b; if (d < 0) d = -d; print (d > 0.001) }')
-            if [[ "$differs" -eq 1 ]]; then
-                pika write --dtype f32 "$PID" "$CG_FOVSCALE_VALUE" "$scale" >/dev/null 2>&1 || true
+        if lookups_left && (( SECONDS >= next )); then
+            lookup_round
+            next=$(( SECONDS + LOOKUP_INTERVAL ))
+            if lookups_left && (( SECONDS >= deadline )); then
+                give_up_lookups
+            elif lookups_left && (( ! waiting )); then
+                waiting=1
+                log "Waiting for ${PENDING[*]:-data_validation_allow_drop}; retrying for up to ${LOOKUP_TIMEOUT}s (load a level or match if this persists)."
             fi
         fi
-        sleep 0.25
+
+        if [[ -n "$BO3_FOV_TARGET" ]]; then
+            track_bo3_fov_step
+        elif (( TRACK_FOV )) && [[ -v DVAR_ADDR[cg_fov] && -v DVAR_ADDR[cg_fovScale] ]]; then
+            track_fov_step
+        fi
+
+        if lookups_left || (( TRACK_FOV )) || [[ -n "$BO3_FOV_TARGET" ]]; then
+            sleep 0.25
+        else
+            sleep 1
+        fi
     done
 }
 
-VALUE_OFFSET=""
-CG_FOV_VALUE=""
-CG_FOVSCALE_VALUE=""
-COM_MAXFPS_VALUE=""
-
-if [[ "$GAME_EXE" == BlackOps3.exe ]]; then
-    prepare_bo3
+apply_bo3_settings() {
+    prepare_bo3 || exit 1
     if (( ENABLE_CONSOLE )); then
         enable_console || true
     fi
@@ -1659,141 +1687,77 @@ if [[ "$GAME_EXE" == BlackOps3.exe ]]; then
     if [[ -n "$FOG_VALUE" ]]; then bo3_unlock_dvar '98 ad 50 84' 1 "$FOG_VALUE" r_fog || true; fi
     if [[ -n "$LOD_BIAS" ]]; then bo3_unlock_dvar 'd7 9c cb b0' 2 "$LOD_BIAS" r_lodBiasRigid || true; fi
     if [[ -n "$LOD_BIAS_MODEL" ]]; then bo3_unlock_dvar 'e7 b7 bf 6b' 2 "$LOD_BIAS_MODEL" r_modelLodBias || true; fi
-    if [[ -n "$BO3_FOV_TARGET" ]]; then
-        track_bo3_fov
-    else
-        while is_game_running; do
-            sleep 1
-        done
+}
+
+apply_settings() {
+    if (( ENABLE_CONSOLE )); then
+        enable_console || true
     fi
-    exit 0
-fi
+    load_cache
+    plan_dvars
+}
 
-if (( ENABLE_CONSOLE )); then
-    enable_console || true
-fi
+main() {
+    parse_args "$@"
+    ADDRESS_FILE="${ADDRESS_FILE_OVERRIDE:-${XDG_CACHE_HOME:-$HOME/.cache}/cod-qol/addresses.conf}"
 
-if [[ "$TRUST_ADDRESSES" -eq 1 ]]; then
-    if ! load_config; then
-        log "Skipping FOV and FPS settings: --trust-addresses found no usable [$GAME_EXE] section in $ADDRESS_FILE."
-    else
-        log "Using addresses from the address file (--trust-addresses, unverified):" \
-            "cg_fov=$CG_FOV_VALUE cg_fovScale=$CG_FOVSCALE_VALUE com_maxfps=$COM_MAXFPS_VALUE"
+    if [[ "$DEBUG" -eq 1 ]]; then
+        source "$(dirname "${BASH_SOURCE[0]}")/debug.sh"
+        start_debug_output "${GAME_CMD[@]}"
     fi
-else
-    USED_CONFIG=0
-
-    if load_config && config_values_plausible; then
-        USED_CONFIG=1
-        log "Using saved addresses from $ADDRESS_FILE:" \
-            "cg_fov=$CG_FOV_VALUE cg_fovScale=$CG_FOVSCALE_VALUE com_maxfps=$COM_MAXFPS_VALUE"
-    fi
-
-    if [[ "$USED_CONFIG" -eq 0 ]]; then
-        log "Locating dvar addresses..."
-
-        # Dvars can be unregistered until the game is past its main menu
-        # (e.g. singleplayer only creates cg_fov's dvar_t once a level is
-        # loaded), so a single discovery attempt right after launch can
-        # find the name string but no dvar_t referencing it yet.
-        DISCOVERY_RETRY_INTERVAL=3
-        DISCOVERY_TIMEOUT=120
-        elapsed=0
-
-        discovered=1
-        until discover_dvar_addresses; do
-            if ! kill -0 "$PID" 2>/dev/null; then
-                log "Game process exited during discovery."
-                exit 1
-            fi
-
-            elapsed=$(( elapsed + DISCOVERY_RETRY_INTERVAL ))
-            if [[ "$elapsed" -ge "$DISCOVERY_TIMEOUT" ]]; then
-                discovered=0
-                break
-            fi
-
-            log "Retrying in ${DISCOVERY_RETRY_INTERVAL}s (make sure you're past the main menu, in a loaded level/match)..."
-            sleep "$DISCOVERY_RETRY_INTERVAL"
-        done
-
-        if (( discovered )); then
-            log "Discovered cg_fov=$CG_FOV_VALUE cg_fovScale=$CG_FOVSCALE_VALUE com_maxfps=$COM_MAXFPS_VALUE"
-            save_config
-        elif (( ${#CONSOLE_PATCHES[@]} )); then
-            log "Skipping FOV and FPS settings because address discovery timed out after ${DISCOVERY_TIMEOUT}s."
-        else
-            log "Error: dynamic address discovery timed out after ${DISCOVERY_TIMEOUT}s."
-            exit 1
-        fi
-    fi
-fi
-
-# Advanced Warfare multiplayer drops the player a few seconds after a protected
-# dvar changes unless this is cleared before the first write. It is left cleared
-# on exit because restoring it freezes the game.
-if [[ -n "$CG_FOV_VALUE" && "$GAME_EXE" == s1_mp64_ship.exe ]] &&
-    ! prepare_aw_drop; then
-    log "Error: could not clear data_validation_allow_drop, so no dvar was changed."
-    exit 1
-fi
-
-if [[ -n "$LOD_BIAS" || -n "$LOD_BIAS_MODEL" || -n "$DOF_VALUE" || -n "$FOG_VALUE" ]]; then
-    if [[ -n "$VALUE_OFFSET" ]] || discover_fov_layout; then
-        freeze_visual_dvars
-    else
-        log "Skipping visual overrides because the dvar layout could not be determined."
-    fi
-fi
-
-if [[ -n "$CG_FOV_VALUE" ]]; then
-    if [[ -n "$FOV_AUTO" ]] && (( ! FOV_GIVEN )); then
-        log "Tracking cg_fov at $CG_FOV_VALUE to hold the rendered FOV at $FOV_AUTO (16:9)."
-    elif [[ -n "$FOV_AUTO" ]] && ! CG_FOVSCALE=$(auto_fov_scale "$FOV_AUTO" "$CG_FOV"); then
-        log "Skipping --fov-auto $FOV_AUTO: with --fov $CG_FOV it needs a cg_fovScale outside 0.2 to 2."
-    else
-        if (( FOV_GIVEN )); then
-            if freeze_value "$CG_FOV_VALUE" f32 "$CG_FOV"; then
-                log "Set cg_fov      = $CG_FOV at $CG_FOV_VALUE"
-            else
-                log "Could not freeze cg_fov at $CG_FOV_VALUE."
-            fi
-        fi
-        if [[ -n "$CG_FOVSCALE" ]]; then
-            if freeze_value "$CG_FOVSCALE_VALUE" f32 "$CG_FOVSCALE"; then
-                log "Set cg_fovScale = $CG_FOVSCALE at $CG_FOVSCALE_VALUE"
-            else
-                log "Could not freeze cg_fovScale at $CG_FOVSCALE_VALUE."
-            fi
-        fi
-    fi
-fi
-
-if [[ -n "$CG_FOV_VALUE" ]] && (( FPS_GIVEN )); then
-    if freeze_value "$COM_MAXFPS_VALUE" i32 "$COM_MAXFPS"; then
-        log "Set com_maxfps  = $COM_MAXFPS at $COM_MAXFPS_VALUE"
-    else
-        log "Could not freeze com_maxfps at $COM_MAXFPS_VALUE."
-    fi
-fi
-
-if [[ -n "$FOV_AUTO" && -n "$CG_FOV_VALUE" ]] && (( ! FOV_GIVEN )); then
-    track_fov
-else
-    while is_game_running; do
-        sleep 1
+    local message
+    for message in "${OPTION_ERRORS[@]}"; do
+        log "$message"
     done
-fi
 
-log "$GAME_EXE exited."
+    trap cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
 
-# Not in cleanup(): that runs on every exit including errors, and a window
-# that vanishes along with the error is useless for reading it.
-if [[ "$DEBUG" -eq 1 ]]; then
-    stop_debug_terminal
-fi
+    if (( ${#GAME_CMD[@]} )); then
+        "${GAME_CMD[@]}" &
+        GAME_PID=$!
+        log "Launched game (PID $GAME_PID), waiting for a recognized Call of Duty executable..."
+    fi
 
-if [[ -n "$GAME_PID" ]]; then
-    wait "$GAME_PID" 2>/dev/null
-    exit $?
-fi
+    start_pika
+    attach_game
+    lock_instance
+    apply_saved_settings
+
+    # Slashless input is applied without --console on the multiplayer executables.
+    case "$GAME_EXE" in
+        BlackOpsMP.exe|CoDWaWmp.exe|iw5mp.exe) ENABLE_CONSOLE=1 ;;
+    esac
+
+    if [[ -z "$CG_FOV$CG_FOVSCALE$FOV_AUTO$COM_MAXFPS$LOD_BIAS$LOD_BIAS_MODEL$DOF_VALUE$FOG_VALUE" ]] &&
+        (( ! ENABLE_CONSOLE )); then
+        log "No settings to apply. Pass options or add a settings file (see the README)."
+        [[ -n "$GAME_PID" ]] || exit 1
+        while is_game_running; do sleep 1; done
+        wait "$GAME_PID" 2>/dev/null
+        exit $?
+    fi
+
+    if [[ "$GAME_EXE" == BlackOps3.exe ]]; then
+        apply_bo3_settings
+    else
+        apply_settings
+    fi
+    run_until_exit
+    log "$GAME_EXE exited."
+
+    # Not in cleanup(): that runs on every exit including errors, and a window
+    # that vanishes along with the error is useless for reading it.
+    if [[ "$DEBUG" -eq 1 ]]; then
+        stop_debug_terminal
+    fi
+
+    if [[ -n "$GAME_PID" ]]; then
+        wait "$GAME_PID" 2>/dev/null
+        exit $?
+    fi
+}
+
+main "$@"
