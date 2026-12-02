@@ -1584,8 +1584,26 @@ apply_dvar() {
     fi
 }
 
-# Locates each pending dvar once, preferring a saved address that still holds a
-# plausible value, and applies it. A dvar that is not found stays pending.
+# Succeeds if the dvar_t holding the value at $1 is named $2. Black Ops moves its
+# dvars between launches, so a saved slot can hold another dvar with a plausible value.
+# Before calibration every value offset that calibrate_value_offset accepts is tried.
+dvar_named() {
+    local addr=$(( $1 )) want off ptr ptype=u32
+    want=$(name_to_hex "$2")
+    want=${want// /}
+    (( PTR_SIZE != 8 )) || ptype=u64
+    for (( off = 0x14 + PTR_SIZE; off >= 0x8; off -= 4 )); do
+        [[ -z "$VALUE_OFFSET" ]] || (( off == VALUE_OFFSET )) || continue
+        ptr=$(read_value $(( addr - off )) "$ptype") || continue
+        (( ptr > 0x10000 )) || continue
+        [[ "$(read_hex "$(printf '0x%x' "$ptr")" $(( ${#2} + 1 )) 2>/dev/null)" == "$want" ]] && return 0
+    done
+    return 1
+}
+
+# Locates each pending dvar once, preferring a saved address that still belongs to
+# the dvar and holds a plausible value, and applies it. A dvar that is not found
+# stays pending.
 lookup_round() {
     local name addr
     local -a search=() still=()
@@ -1600,7 +1618,8 @@ lookup_round() {
 
     for name in "${PENDING[@]}"; do
         if [[ -v CACHED_ADDR[$name] ]] &&
-            { (( TRUST_ADDRESSES )) || is_plausible_value "$name" "${CACHED_ADDR[$name]}"; }; then
+            { (( TRUST_ADDRESSES )) || { dvar_named "${CACHED_ADDR[$name]}" "$name" &&
+                is_plausible_value "$name" "${CACHED_ADDR[$name]}"; }; }; then
             log "Using the saved $name address from $ADDRESS_FILE."
             apply_dvar "$name" "${CACHED_ADDR[$name]}"
         else
