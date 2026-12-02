@@ -1391,17 +1391,20 @@ pool_field_candidates() {
     printf '%s\n' "${all_hits[@]}"
 }
 
-# A dvar_t starts with its name pointer, a second pointer into the same name
-# pool (either direction from the name, e.g. r_blur holds name-0x20), and a
-# small type field (1 bool, 2 float, 6 int). Other structures can hold the name
+# A dvar_t starts with its name pointer, a second pointer that lands within 0x1000
+# of one copy of the name (e.g. r_blur holds name-0x20), and a small type field.
+# Black Ops points the name at a heap copy and the second pointer near the module
+# copy, so every copy in $2 onward counts. Other structures can hold the name
 # pointer by coincidence, which is what leaves several candidates behind.
 dvar_header_plausible() {
-    local field=$1 name_ptr name2 type
-    name_ptr=$(read_value "$field" i32) || return 1
-    name2=$(read_value $(( field + 4 )) i32) || return 1
-    type=$(read_value $(( field + 0x10 )) i32) || return 1
+    local field=$1 name2 type copy
+    name2=$(read_value "$(( field + 4 ))" i32) || return 1
+    type=$(read_value "$(( field + 0x10 ))" i32) || return 1
     (( name2 > 0x10000 && type >= 0 && type <= 15 )) || return 1
-    (( name2 > name_ptr - 0x1000 && name2 < name_ptr + 0x1000 ))
+    for copy in "${@:2}"; do
+        (( name2 > copy - 0x1000 && name2 < copy + 0x1000 )) && return 0
+    done
+    return 1
 }
 
 # Picks the one pooled field candidate for the dvar whose reset slot (0x20 past the
@@ -1409,7 +1412,7 @@ dvar_header_plausible() {
 # matches on a plausible current value instead.
 resolve_dvar_field() {
     local name="$1" dtype reset lo hi field out
-    local -a candidates matches=() structured=()
+    local -a candidates matches=() structured=() copies
     read -r dtype reset lo hi <<<"${DVAR_SPEC[$name]}"
 
     out=$(pool_field_candidates "$name") || return 1
@@ -1424,8 +1427,9 @@ resolve_dvar_field() {
     done
 
     if [[ "${#matches[@]}" -gt 1 ]]; then
+        mapfile -t copies < <(find_name_string_candidates "$name")
         for field in "${matches[@]}"; do
-            if dvar_header_plausible "$field"; then structured+=("$field"); fi
+            if dvar_header_plausible "$field" "${copies[@]}"; then structured+=("$field"); fi
         done
         matches=("${structured[@]}")
     fi
