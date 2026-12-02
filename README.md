@@ -120,3 +120,7 @@ This is skipped if [T7 Patch](https://github.com/Scroptss/T7Patch) is used.
 
 Disabling the checks without [T7 Patch](https://github.com/Scroptss/T7Patch) needs pika with `patch-batch` and `restore-batch` with `--suspend`,  
 which [this fork](https://github.com/reqlay/pika) provides. Everything else works with upstream pika.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
