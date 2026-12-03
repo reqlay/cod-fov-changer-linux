@@ -65,8 +65,8 @@ Black Ops III differs on several flags (see Black Ops III).
 
 ### Settings file
 
-`~/.config/cod-qol/settings.conf`, with one section per game executable. Keys
-are the flag names without `--`.  
+`~/.config/cod-qol/settings.conf`, with one section per game executable.  
+Keys are the flag names without `--`.  
 Command-line flags override the file.
 
 ```ini
